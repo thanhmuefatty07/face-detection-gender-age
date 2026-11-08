@@ -226,7 +226,10 @@ class ExtremeQualityAuditor:
         l_patch = lab_img[y0:y1, lx0:lx1].astype(np.float64)
         r_patch = lab_img[y0:y1, rx0:rx1].astype(np.float64)
         if l_patch.size > 0 and r_patch.size > 0:
-            l_cv = 0.5 * (float(np.median(l_patch[:, :, 0])) + float(np.median(r_patch[:, :, 0])))
+            l_med = 0.5 * (float(np.median(l_patch[:, :, 0])) + float(np.median(r_patch[:, :, 0])))
+            l_bright = max(float(np.percentile(l_patch[:, :, 0], 80)), float(np.percentile(r_patch[:, :, 0], 80)))
+            shade_span = max(0.0, l_bright - l_med)
+            l_cv = l_med + (0.85 * shade_span if shade_span > 1.5 else 0.0)
             a_cv = 0.5 * (float(np.median(l_patch[:, :, 1])) + float(np.median(r_patch[:, :, 1])))
             b_cv = 0.5 * (float(np.median(l_patch[:, :, 2])) + float(np.median(r_patch[:, :, 2])))
         else:
