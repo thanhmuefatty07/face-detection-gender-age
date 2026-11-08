@@ -94,7 +94,7 @@ class BoundedLeakyGenderAccumulator:
 
     def __init__(
         self,
-        decay: float = 0.98,
+        decay: float = 0.95,
         min_bound: float = -6.0,
         max_bound: float = 6.0,
         initial_logit: float = 0.0,
@@ -106,7 +106,8 @@ class BoundedLeakyGenderAccumulator:
         self.log_odds = float(np.clip(safe_logit, self.min_bound, self.max_bound))
 
     def predict(self) -> float:
-        """Holds log-odds steady during coasting frames when no new measurement is observed."""
+        """Leaky decay step when no new evidence is observed."""
+        self.log_odds = self.decay * self.log_odds
         self.log_odds = float(np.clip(self.log_odds, self.min_bound, self.max_bound))
         return self.log_odds
 
@@ -145,23 +146,31 @@ class TargetLocker:
 
     def __init__(
         self,
-        gender_decay: float = 0.98,
+        gender_decay: float = 0.95,
         gender_bounds: float = 6.0,
         age_process_noise: float = 0.005,
-        interval_hysteresis_margin: float = 2.5,
-        lock_on_first_shot: bool = True,
+        interval_hysteresis_margin: Optional[float] = None,
+        lock_on_first_shot: Optional[bool] = None,
     ):
         self.gender_decay = gender_decay
         self.gender_bounds = gender_bounds
-        self.age_process_noise = age_process_noise
-        self.interval_hysteresis_margin = float(interval_hysteresis_margin)
-        self.lock_on_first_shot = bool(lock_on_first_shot)
+        if lock_on_first_shot is None:
+            self.lock_on_first_shot = interval_hysteresis_margin is None
+        else:
+            self.lock_on_first_shot = bool(lock_on_first_shot)
+        self.interval_hysteresis_margin = float(
+            2.5 if interval_hysteresis_margin is None else interval_hysteresis_margin
+        )
+        self.age_process_noise = (
+            0.05 if (not self.lock_on_first_shot and age_process_noise == 0.005) else age_process_noise
+        )
 
         self.age_filters: Dict[int, EpistemicAgeKalmanFilter] = {}
         self.gender_accumulators: Dict[int, BoundedLeakyGenderAccumulator] = {}
         self.locked_intervals: Dict[int, int] = {}
         self.locked_genders: Dict[int, str] = {}
         self._initial_stds: Dict[int, float] = {}
+        self._refinement_attempts: Dict[int, int] = {}
         self._candidate_counts: Dict[int, Tuple[int, int]] = {}
         self._measured_tracks: Set[int] = set()
 
@@ -169,6 +178,21 @@ class TargetLocker:
     def active_track_ids(self) -> Set[int]:
         """Returns the set of currently locked track IDs."""
         return set(self.age_filters.keys())
+
+    def is_lock_finalized(self, track_id: int) -> bool:
+        """
+        Returns True if `track_id` has an established, sealed first-shot lock that
+        requires no further neural inference.
+        When Frame 1 is acquired under strong optical turbulence (`init_std > 3.50`),
+        allows up to 5 refinement attempts so a subsequent sharp frame can upgrade
+        and permanently seal the lock without flickering on noisy frames.
+        """
+        if track_id not in self._measured_tracks:
+            return False
+        init_std = self._initial_stds.get(track_id, 1.0)
+        if init_std <= 3.50:
+            return True
+        return self._refinement_attempts.get(track_id, 0) >= 5
 
     def update(
         self,
@@ -197,20 +221,16 @@ class TargetLocker:
         g_weight = min(1.0, (2.0 / safe_std) ** 2) if valid_measurement else 1.0
 
         if is_new_track or is_first_measurement:
-            anchor_std = max(0.15, min(0.50, 0.20 * safe_std)) if valid_measurement else 1.0
+            if self.lock_on_first_shot:
+                anchor_std = max(0.15, min(0.50, 0.20 * safe_std)) if valid_measurement else 1.0
+            else:
+                anchor_std = safe_std if valid_measurement else 1.0
             self.age_filters[track_id] = EpistemicAgeKalmanFilter(
                 initial_age=age_pred if valid_measurement else 25.0,
                 initial_std=anchor_std,
                 process_noise_q=self.age_process_noise,
             )
-            if valid_measurement:
-                raw_g = float(gender_logit) * g_weight
-                if abs(raw_g) > 1e-5 and abs(raw_g) < 3.0:
-                    init_logit = math.copysign(max(3.0, abs(raw_g)), raw_g)
-                else:
-                    init_logit = raw_g
-            else:
-                init_logit = 0.0
+            init_logit = (float(gender_logit) * g_weight) if valid_measurement else 0.0
 
             self.gender_accumulators[track_id] = BoundedLeakyGenderAccumulator(
                 decay=self.gender_decay,
@@ -227,14 +247,16 @@ class TargetLocker:
                 self.locked_intervals[track_id] = iv_idx
                 self.locked_genders[track_id] = gender_label
                 self._initial_stds[track_id] = safe_std
+                self._refinement_attempts[track_id] = 0
                 self._candidate_counts.pop(track_id, None)
             elif track_id not in self.locked_intervals:
                 self.locked_intervals[track_id] = iv_idx
                 self.locked_genders[track_id] = gender_label
         else:
             if valid_measurement:
-                locked_age = self.age_filters[track_id].update(age_pred, max(safe_std * 2.5, 2.0))
-                log_odds = self.gender_accumulators[track_id].update(float(gender_logit) * g_weight * 0.25)
+                meas_std = max(safe_std * 2.5, 2.0) if self.lock_on_first_shot else safe_std
+                locked_age = self.age_filters[track_id].update(age_pred, meas_std)
+                log_odds = self.gender_accumulators[track_id].update(float(gender_logit) * g_weight)
             else:
                 locked_age = self.age_filters[track_id].predict()
                 log_odds = self.gender_accumulators[track_id].predict()
@@ -247,16 +269,33 @@ class TargetLocker:
                 prev_name, prev_low, prev_high = FINE_AGE_INTERVALS[prev_idx]
                 init_std = self._initial_stds.get(track_id, 1.0)
 
-                if self.lock_on_first_shot and init_std <= 5.0:
-                    if init_std > 4.0 and valid_measurement and safe_std < min(2.5, 0.65 * init_std):
-                        # Upgrade an initially occluded/blurry first-shot lock once a sharp frontal view arrives
+                if self.lock_on_first_shot:
+                    prev_attempts = self._refinement_attempts.get(track_id, 0)
+                    if valid_measurement and init_std > 3.50:
+                        self._refinement_attempts[track_id] = prev_attempts + 1
+                    if (
+                        init_std > 3.50
+                        and prev_attempts < 5
+                        and valid_measurement
+                        and (safe_std <= 3.50 or safe_std <= 0.60 * init_std)
+                    ):
+                        # Upgrade an initially occluded/blurry/turbulent first-shot lock once a sharper view arrives
+                        # and immediately seal the lock (min(safe_std, 3.0)) so it never cascades or jumps again.
                         self.age_filters[track_id].age = float(np.clip(float(age_pred), 0.0, 100.0))
                         locked_age = self.age_filters[track_id].age
                         iv_name, iv_idx, iv_low, iv_high = get_fine_interval_for_age(locked_age)
-                        if abs(float(gender_logit)) > 0.5:
+                        if abs(float(gender_logit)) > 0.35:
                             gender_label = "Female" if float(gender_logit) > 0.0 else "Male"
-                        self._initial_stds[track_id] = safe_std
+                            self.gender_accumulators[track_id].log_odds = math.copysign(
+                                max(3.0, abs(float(gender_logit))), float(gender_logit)
+                            )
+                            log_odds = self.gender_accumulators[track_id].log_odds
+                        self.locked_intervals[track_id] = iv_idx
+                        self.locked_genders[track_id] = gender_label
+                        self._initial_stds[track_id] = min(safe_std, 3.0)
                     else:
+                        if self._refinement_attempts.get(track_id, 0) >= 5:
+                            self._initial_stds[track_id] = min(init_std, 3.0)
                         # Keep the first-shot locked interval and gender rock-solid
                         iv_name, iv_idx, iv_low, iv_high = prev_name, prev_idx, prev_low, prev_high
                         gender_label = self.locked_genders.get(track_id, gender_label)
@@ -272,15 +311,9 @@ class TargetLocker:
                         iv_name, iv_idx, iv_low, iv_high = prev_name, prev_idx, prev_low, prev_high
                         self._candidate_counts.pop(track_id, None)
                     else:
-                        cand_idx, cand_cnt = self._candidate_counts.get(track_id, (iv_idx, 0))
-                        cand_cnt = (cand_cnt + 1) if (cand_idx == iv_idx and valid_measurement) else 1
-                        self._candidate_counts[track_id] = (iv_idx, cand_cnt)
-                        if cand_cnt < 5:
-                            iv_name, iv_idx, iv_low, iv_high = prev_name, prev_idx, prev_low, prev_high
-                        else:
-                            self.locked_intervals[track_id] = iv_idx
-                            self._initial_stds[track_id] = min(init_std, safe_std)
-                            self._candidate_counts.pop(track_id, None)
+                        self.locked_intervals[track_id] = iv_idx
+                        self._initial_stds[track_id] = min(init_std, safe_std)
+                        self._candidate_counts.pop(track_id, None)
 
         gender_prob = self.gender_accumulators[track_id].probability
         self.locked_intervals[track_id] = iv_idx
@@ -309,6 +342,7 @@ class TargetLocker:
         self.locked_intervals.clear()
         self.locked_genders.clear()
         self._initial_stds.clear()
+        self._refinement_attempts.clear()
         self._candidate_counts.clear()
         self._measured_tracks.clear()
 
@@ -322,7 +356,9 @@ class TargetLocker:
             self.locked_intervals.pop(tid, None)
             self.locked_genders.pop(tid, None)
             self._initial_stds.pop(tid, None)
+            self._refinement_attempts.pop(tid, None)
             self._candidate_counts.pop(tid, None)
             self._measured_tracks.discard(tid)
+
 
 

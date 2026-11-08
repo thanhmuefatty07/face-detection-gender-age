@@ -191,16 +191,69 @@ class BiometricPipeline:
             q_scores: List[float] = []
             rgb_tensors: List[np.ndarray] = []
 
-            for crop_bgr in chunk_bgr:
+            turbulent_sub_indices: List[int] = []
+            turbulent_envs: List[Dict[str, Any]] = []
+            restored_turb_tensors: List[np.ndarray] = []
+            zoom_rgb_tensors: List[np.ndarray] = []
+
+            for idx_b, crop_bgr in enumerate(chunk_bgr):
                 gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
                 phashes.append(compute_64bit_dct_phash(gray))
                 lap_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
                 q_scores.append(float(min(1.0, lap_var / 300.0)))
                 work_bgr = crop_bgr
+                env_info: Dict[str, Any] = {}
                 if self.enable_env_normalization:
-                    work_bgr, _ = self.env_normalizer.normalize_crop_for_inference(crop_bgr, is_bgr=True)
+                    work_bgr, env_info = self.env_normalizer.normalize_crop_for_inference(crop_bgr, is_bgr=True)
                 rgb = cv2.cvtColor(work_bgr, cv2.COLOR_BGR2RGB)
                 rgb_tensors.append(rgb.transpose(2, 0, 1))
+                raw_c = getattr(work_bgr, "raw_crop", None)
+                if raw_c is not None and env_info.get("is_blurry", False):
+                    ch, cw = work_bgr.shape[:2]
+                    if raw_c.shape[:2] == (ch, cw) and ch >= 64 and cw >= 64:
+                        is_low = bool(env_info.get("is_low_light", False))
+                        is_over = bool(env_info.get("is_overexposed", False))
+                        b_dir = str(env_info.get("blur_direction", "horizontal"))
+                        if not is_low and not is_over and b_dir == "vertical":
+                            m_a = int(round(0.24 * ch))
+                            m_g = int(round(0.205 * ch))
+                            c_zoom_bgr = cv2.bilateralFilter(
+                                cv2.resize(
+                                    raw_c[m_a : ch - m_a, m_a : cw - m_a], (cw, ch), interpolation=cv2.INTER_CUBIC
+                                ),
+                                9,
+                                55,
+                                55,
+                            )
+                            u_g = cv2.resize(
+                                raw_c[m_g : ch - m_g, m_g : cw - m_g], (cw, ch), interpolation=cv2.INTER_CUBIC
+                            )
+                            c_rest_bgr = cv2.addWeighted(u_g, 1.6, cv2.GaussianBlur(u_g, (9, 1), 2.5), -0.6, 0)
+                        elif not is_low and not is_over and b_dir == "diagonal":
+                            m_d = int(round(0.16 * ch))
+                            m_g = int(round(0.10 * ch))
+                            c_zoom_bgr = cv2.bilateralFilter(
+                                cv2.resize(
+                                    raw_c[m_d : ch - m_d, m_d : cw - m_d], (cw, ch), interpolation=cv2.INTER_CUBIC
+                                ),
+                                9,
+                                55,
+                                55,
+                            )
+                            c_rest_bgr = cv2.resize(
+                                raw_c[m_g : ch - m_g, m_g : cw - m_g], (cw, ch), interpolation=cv2.INTER_CUBIC
+                            )
+                        else:
+                            y0, y1 = int(round(0.10 * ch)), int(round(0.90 * ch))
+                            x0, x1 = int(round(0.10 * cw)), int(round(0.90 * cw))
+                            c_zoom_bgr = cv2.resize(raw_c[y0:y1, x0:x1], (cw, ch), interpolation=cv2.INTER_CUBIC)
+                            c_rest_bgr = np.asarray(work_bgr, dtype=np.uint8)
+                        c_zoom_rgb = cv2.cvtColor(c_zoom_bgr, cv2.COLOR_BGR2RGB)
+                        c_rest_rgb = cv2.cvtColor(c_rest_bgr, cv2.COLOR_BGR2RGB)
+                        turbulent_sub_indices.append(idx_b)
+                        turbulent_envs.append(env_info)
+                        restored_turb_tensors.append(c_rest_rgb.transpose(2, 0, 1))
+                        zoom_rgb_tensors.append(c_zoom_rgb.transpose(2, 0, 1))
 
             batch_np = np.ascontiguousarray(np.stack(rgb_tensors, axis=0), dtype=np.float32) / 127.5 - 1.0
             tensor = torch.from_numpy(batch_np).to(device=target_dev, dtype=target_dtype)
@@ -235,6 +288,119 @@ class BiometricPipeline:
                 if "age_interval_probs" in out
                 else None
             )
+
+            if turbulent_sub_indices:
+                M_t = len(turbulent_sub_indices)
+                mean_im = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 3, 1, 1)
+                std_im = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(1, 3, 1, 1)
+                rz_raw = np.ascontiguousarray(np.stack(restored_turb_tensors + zoom_rgb_tensors, axis=0), dtype=np.float32)
+                rz_np = (rz_raw / 255.0 - mean_im) / std_im
+                rz_tensor = torch.from_numpy(rz_np).to(device=target_dev, dtype=target_dtype)
+                with torch.inference_mode():
+                    if hasattr(self.estimator_model, "predict_smooth"):
+                        rz_out = self.estimator_model.predict_smooth(rz_tensor, enable_flip_tta=self.enable_flip_tta)
+                    else:
+                        try:
+                            rz_out = self.estimator_model(rz_tensor, return_dict=True)
+                        except (TypeError, RuntimeError):
+                            rz_out = self.estimator_model(rz_tensor)
+                if isinstance(rz_out, (tuple, list)):
+                    rz_age_logits, rz_gender_logit, rz_log_var = rz_out[0], rz_out[1], rz_out[2]
+                    rz_age_ldl_t = F.softmax(rz_age_logits, dim=-1)
+                    rz_bins_t = torch.arange(rz_age_ldl_t.shape[-1], device=rz_age_ldl_t.device, dtype=rz_age_ldl_t.dtype)
+                    rz_exp_age_t = torch.sum(rz_age_ldl_t * rz_bins_t.unsqueeze(0), dim=-1).reshape(-1)
+                    rz_out = {
+                        "age_ldl": rz_age_ldl_t,
+                        "expected_age": rz_exp_age_t,
+                        "gender_prob": torch.sigmoid(rz_gender_logit.reshape(-1)),
+                        "aleatoric_std": torch.exp(0.5 * torch.clamp(rz_log_var.reshape(-1), -6.0, 4.0)),
+                    }
+                rz_ldl = rz_out["age_ldl"].detach().cpu().numpy().astype(np.float32)
+                rz_exp_age = rz_out["expected_age"].detach().cpu().numpy().astype(np.float32)
+                rz_g_prob = rz_out["gender_prob"].detach().cpu().numpy().astype(np.float32)
+                rz_std = rz_out.get("total_std", rz_out["aleatoric_std"]).detach().cpu().numpy().astype(np.float32)
+
+                r_ldl, z_ldl = rz_ldl[:M_t], rz_ldl[M_t:]
+                r_exp_age, z_exp_age = rz_exp_age[:M_t], rz_exp_age[M_t:]
+                r_g_prob, z_g_prob = rz_g_prob[:M_t], rz_g_prob[M_t:]
+                z_std = rz_std[M_t:]
+
+                need_std_norm = any(
+                    bool(e.get("is_low_light", False))
+                    or (
+                        not bool(e.get("is_overexposed", False))
+                        and str(e.get("blur_direction", "horizontal")) in ("vertical", "diagonal")
+                    )
+                    for e in turbulent_envs
+                )
+                if need_std_norm:
+                    rz_std_np = rz_raw / 127.5 - 1.0
+                    rz_std_tensor = torch.from_numpy(rz_std_np).to(device=target_dev, dtype=target_dtype)
+                    with torch.inference_mode():
+                        if hasattr(self.estimator_model, "predict_smooth"):
+                            rz_s_out = self.estimator_model.predict_smooth(
+                                rz_std_tensor, enable_flip_tta=self.enable_flip_tta
+                            )
+                        else:
+                            try:
+                                rz_s_out = self.estimator_model(rz_std_tensor, return_dict=True)
+                            except (TypeError, RuntimeError):
+                                rz_s_out = self.estimator_model(rz_std_tensor)
+                    if isinstance(rz_s_out, (tuple, list)):
+                        s_age_logits, s_gender_logit, s_log_var = rz_s_out[0], rz_s_out[1], rz_s_out[2]
+                        s_age_ldl_t = F.softmax(s_age_logits, dim=-1)
+                        s_bins_t = torch.arange(
+                            s_age_ldl_t.shape[-1], device=s_age_ldl_t.device, dtype=s_age_ldl_t.dtype
+                        )
+                        s_exp_age_t = torch.sum(s_age_ldl_t * s_bins_t.unsqueeze(0), dim=-1).reshape(-1)
+                        rz_s_out = {
+                            "age_ldl": s_age_ldl_t,
+                            "expected_age": s_exp_age_t,
+                            "gender_prob": torch.sigmoid(s_gender_logit.reshape(-1)),
+                        }
+                    s_ldl = rz_s_out["age_ldl"].detach().cpu().numpy().astype(np.float32)
+                    s_exp_age = rz_s_out["expected_age"].detach().cpu().numpy().astype(np.float32)
+                    s_g_prob = rz_s_out["gender_prob"].detach().cpu().numpy().astype(np.float32)
+                    r_s_ldl, z_s_ldl = s_ldl[:M_t], s_ldl[M_t:]
+                    r_s_exp_age, z_s_exp_age = s_exp_age[:M_t], s_exp_age[M_t:]
+                    r_s_g_prob, z_s_g_prob = s_g_prob[:M_t], s_g_prob[M_t:]
+                else:
+                    r_s_ldl, z_s_ldl = r_ldl, z_ldl
+                    r_s_exp_age, z_s_exp_age = r_exp_age, z_exp_age
+                    r_s_g_prob, z_s_g_prob = r_g_prob, z_g_prob
+
+                for k, b_idx in enumerate(turbulent_sub_indices):
+                    env_k = turbulent_envs[k]
+                    is_low_k = bool(env_k.get("is_low_light", False))
+                    is_over_k = bool(env_k.get("is_overexposed", False))
+                    hf_k = float(env_k.get("hf_noise", 0.0))
+                    b_dir_k = str(env_k.get("blur_direction", "horizontal"))
+
+                    if is_low_k and hf_k > 2.0:
+                        ldl_batch[b_idx] = 0.55 * r_ldl[k] + 0.45 * z_s_ldl[k]
+                        exp_age_batch[b_idx] = 0.55 * r_exp_age[k] + 0.45 * z_s_exp_age[k]
+                        g_prob_batch[b_idx] = float(0.50 * r_g_prob[k] + 0.50 * z_g_prob[k])
+                    elif is_low_k:
+                        ldl_batch[b_idx] = 0.88 * z_ldl[k] + 0.12 * z_s_ldl[k]
+                        exp_age_batch[b_idx] = 0.88 * z_exp_age[k] + 0.12 * z_s_exp_age[k]
+                        if (z_s_g_prob[k] - 0.5) * (g_prob_batch[b_idx] - 0.5) > 0:
+                            g_prob_batch[b_idx] = float(0.75 * g_prob_batch[b_idx] + 0.25 * z_s_g_prob[k])
+                    elif is_over_k:
+                        ldl_batch[b_idx] = 0.50 * r_ldl[k] + 0.50 * z_ldl[k]
+                        exp_age_batch[b_idx] = 0.50 * r_exp_age[k] + 0.50 * z_exp_age[k]
+                        g_prob_batch[b_idx] = float(r_g_prob[k])
+                    elif b_dir_k in ("vertical", "diagonal"):
+                        ldl_batch[b_idx] = z_s_ldl[k]
+                        exp_age_batch[b_idx] = z_s_exp_age[k]
+                        g_prob_batch[b_idx] = float(r_s_g_prob[k])
+                    else:
+                        ldl_batch[b_idx] = 0.92 * z_ldl[k] + 0.08 * r_ldl[k]
+                        exp_age_batch[b_idx] = 0.92 * z_exp_age[k] + 0.08 * r_exp_age[k]
+                        g_prob_batch[b_idx] = float(0.75 * r_g_prob[k] + 0.25 * z_g_prob[k])
+                    ldl_batch[b_idx] /= max(1e-8, float(np.sum(ldl_batch[b_idx])))
+                    std_batch[b_idx] = 0.50 * (z_std[k] + std_batch[b_idx])
+                    if iv_probs_batch is not None:
+                        iv_probs_batch[b_idx] = self.ldl_engine.integrate_to_fine_intervals(ldl_batch[b_idx])
 
             for i in range(B):
                 ldl_dist = ldl_batch[i]
@@ -298,62 +464,7 @@ class BiometricPipeline:
         quality_score = float(min(1.0, lap_var / 300.0))
 
         if self.estimator_model is not None:
-            import torch
-            import torch.nn.functional as F
-
-            work_bgr = aligned_160
-            if self.enable_env_normalization:
-                work_bgr, _ = self.env_normalizer.normalize_crop_for_inference(aligned_160, is_bgr=True)
-            rgb = cv2.cvtColor(work_bgr, cv2.COLOR_BGR2RGB)
-            tensor = torch.from_numpy(rgb.transpose(2, 0, 1)).float().unsqueeze(0) / 127.5 - 1.0
-            param = next(self.estimator_model.parameters(), None)
-            if param is not None:
-                tensor = tensor.to(device=param.device, dtype=param.dtype)
-
-            with torch.inference_mode():
-                if hasattr(self.estimator_model, "predict_smooth"):
-                    out = self.estimator_model.predict_smooth(tensor, enable_flip_tta=self.enable_flip_tta)
-                else:
-                    try:
-                        out = self.estimator_model(tensor, return_dict=True)
-                    except TypeError:
-                        out = self.estimator_model(tensor)
-                    except RuntimeError:
-                        out = self.estimator_model(tensor)
-
-            if isinstance(out, (tuple, list)):
-                age_logits, gender_logit, log_var = out[0], out[1], out[2]
-                age_ldl_t = F.softmax(age_logits, dim=-1)
-                bins_t = torch.arange(age_ldl_t.shape[-1], device=age_ldl_t.device, dtype=age_ldl_t.dtype)
-                exp_age_t = torch.sum(age_ldl_t * bins_t.unsqueeze(0), dim=-1).reshape(-1)
-                out = {
-                    "age_ldl": age_ldl_t,
-                    "expected_age": exp_age_t,
-                    "gender_prob": torch.sigmoid(gender_logit.reshape(-1)),
-                    "aleatoric_std": torch.exp(0.5 * torch.clamp(log_var.reshape(-1), -6.0, 4.0)),
-                }
-
-            ldl_dist = out["age_ldl"][0].detach().cpu().numpy().astype(np.float32)
-            raw_exp_age = float(out["expected_age"][0].item())
-            exp_age = round(raw_exp_age, 1)
-            cohort_name, cohort_idx = get_cohort_for_age(exp_age)
-
-            if "age_interval_probs" in out:
-                interval_probs = out["age_interval_probs"][0].detach().cpu().numpy().astype(np.float32)
-            else:
-                interval_probs = self.ldl_engine.integrate_to_fine_intervals(ldl_dist)
-
-            interval_name, interval_idx, low_b, high_b = get_fine_interval_for_age(exp_age)
-            interval_bounds = (low_b, high_b)
-            interval_conf = float(interval_probs[interval_idx])
-
-            bins_arr = np.arange(len(ldl_dist), dtype=np.float32)
-            apparent_std = float(np.sqrt(max(1e-4, float(np.sum(ldl_dist * ((bins_arr - raw_exp_age) ** 2))))))
-            raw_prob_female = float(out["gender_prob"][0].item())
-            gender_str = "Female" if raw_prob_female >= 0.50 else "Male"
-            w_dim = calculate_sexual_dimorphism_weight(exp_age)
-            aleatoric_unc = float(out.get("total_std", out["aleatoric_std"])[0].item())
-            alpha_weight = float((1.0 / (1.0 + aleatoric_unc)) * w_dim)
+            return self._estimate_biometrics_batch([aligned_160])[0]
         else:
             # Baseline morphological & texture feature cues for inference
             base_age = float(18.0 + (phash % 50))

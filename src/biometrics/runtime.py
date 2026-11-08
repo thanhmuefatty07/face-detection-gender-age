@@ -616,7 +616,27 @@ class EnvironmentNormalizer:
         raw_cast_mag = math.hypot(a_shift, b_shift)
 
         gray_u8 = lab[:, :, 0]
-        lap_var = float(cv2.Laplacian(gray_u8, cv2.CV_64F).var())
+        lap_raw = float(cv2.Laplacian(gray_u8, cv2.CV_64F).var())
+        g_smooth = cv2.GaussianBlur(gray_u8, (5, 5), 1.4)
+        lap_smooth = float(cv2.Laplacian(g_smooth, cv2.CV_64F).var())
+        hf_noise = float(np.std(gray_u8.astype(np.float32) - g_smooth.astype(np.float32)))
+        illum_scale = min(4.2, 120.0 / max(mean_l, 10.0)) if mean_l < 95.0 else 1.0
+        lap_smooth_norm = float(cv2.Laplacian(g_smooth.astype(np.float32) * illum_scale, cv2.CV_32F).var())
+        lap_raw_norm = float(lap_raw * (illum_scale ** 2))
+        lap_var = lap_smooth if (hf_noise > 2.2 and lap_raw > 18.0 * max(lap_smooth, 0.1)) else lap_raw
+
+        by1, by2 = int(0.21 * ph), max(int(0.21 * ph) + 4, int(0.79 * ph))
+        bx1, bx2 = int(0.21 * pw), max(int(0.21 * pw) + 4, int(0.79 * pw))
+        b_inner = g_smooth[by1:by2, bx1:bx2].astype(np.float32)
+        gx_val = float(np.mean(np.abs(cv2.Sobel(b_inner, cv2.CV_32F, 1, 0, ksize=3)))) if b_inner.size > 0 else 1.0
+        gy_val = float(np.mean(np.abs(cv2.Sobel(b_inner, cv2.CV_32F, 0, 1, ksize=3)))) if b_inner.size > 0 else 1.0
+        gx_gy_ratio = float(gx_val / max(gy_val, 1e-4))
+        if gx_gy_ratio < 0.72:
+            blur_direction = "horizontal"
+        elif gx_gy_ratio >= 1.25:
+            blur_direction = "vertical"
+        else:
+            blur_direction = "diagonal"
 
         is_low_light = (mean_l < self.low_light_thresh) or (
             mean_l < 85.0 and shadow_ratio > 0.45 and inner_mean_l < 85.0
@@ -634,7 +654,16 @@ class EnvironmentNormalizer:
         is_color_cast = (excess_cast_mag > self.color_cast_thresh) or (
             (a_shift < -6.0 or b_shift < -6.0) and raw_cast_mag > 10.0
         )
-        is_blurry = (lap_var < self.blur_laplacian_thresh)
+        if mean_l < 65.0 and hf_noise <= 2.0:
+            is_blurry = bool(
+                (lap_smooth_norm < 12.0 and lap_raw_norm < 50.0)
+                or gx_gy_ratio < 0.55
+                or gx_gy_ratio >= 1.25
+            )
+        elif hf_noise > 5.0:
+            is_blurry = bool(lap_var < self.blur_laplacian_thresh or lap_smooth_norm < 12.0)
+        else:
+            is_blurry = bool(lap_var < self.blur_laplacian_thresh)
 
         active_flags = sum([is_low_light, is_backlight, is_overexposed, is_color_cast, is_blurry])
         if active_flags >= 2:
@@ -654,13 +683,15 @@ class EnvironmentNormalizer:
 
         unc_mult = 1.0
         if is_low_light or is_backlight:
-            unc_mult += 0.15
+            unc_mult += 0.22
         if is_overexposed:
-            unc_mult += 0.12
-        if is_blurry:
             unc_mult += 0.15
+        if is_blurry:
+            unc_mult += 0.70 if lap_var < 12.0 else 0.35
         if is_color_cast:
             unc_mult += 0.08
+        if active_flags >= 2 or hf_noise > 4.5:
+            unc_mult += 0.35
 
         return {
             "regime": regime,
@@ -682,13 +713,18 @@ class EnvironmentNormalizer:
             "excess_a": excess_a,
             "excess_b": excess_b,
             "laplacian_var": lap_var,
-            "uncertainty_multiplier": min(1.75, unc_mult),
+            "raw_laplacian_var": lap_raw,
+            "lap_smooth_norm": lap_smooth_norm,
+            "hf_noise": hf_noise,
+            "gx_gy_ratio": gx_gy_ratio,
+            "blur_direction": blur_direction,
+            "uncertainty_multiplier": min(2.25, unc_mult),
         }
 
     def normalize_frame_for_detection(self, frame_bgr: np.ndarray) -> Tuple[np.ndarray, Dict[str, Any]]:
         """
         Enhances a full camera frame for robust face detection across extreme lighting
-        (dark rooms, strong backlighting, directional shadows, glare, color casts).
+        (dark rooms, strong backlighting, directional shadows, glare, color casts, motion blur).
         """
         img3 = self._ensure_3ch_u8(frame_bgr, is_bgr=True)
         if img3 is None:
@@ -724,7 +760,61 @@ class EnvironmentNormalizer:
             lab[:, :, 2] = np.clip(lab[:, :, 2].astype(np.float32) - 0.70 * db, 0, 255).astype(np.uint8)
 
         enhanced = cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
+        if info["is_blurry"]:
+            g_blur = cv2.GaussianBlur(enhanced, (5, 5), 1.4)
+            enhanced = cv2.addWeighted(enhanced, 1.45, g_blur, -0.45, 0)
         return enhanced, info
+
+    @staticmethod
+    def _wiener_deconvolve_crop(
+        img3: np.ndarray,
+        is_low_light: bool = False,
+        is_bgr: bool = True,
+    ) -> np.ndarray:
+        """
+        Restores motion-blurred or compound dark+blurred face crops via native-scale (128x128)
+        directional FFT Wiener deconvolution and bilateral ringing suppression.
+        """
+        orig_h, orig_w = img3.shape[:2]
+        bgr = img3 if is_bgr else cv2.cvtColor(img3, cv2.COLOR_RGB2BGR)
+        small = cv2.resize(bgr, (128, 128), interpolation=cv2.INTER_AREA)
+        work = small
+        if is_low_light:
+            den = cv2.fastNlMeansDenoisingColored(work, None, 8, 8, 5, 15)
+            gain = min(3.8, 110.0 / max(float(np.mean(den)), 8.0))
+            work = np.clip(den.astype(np.float32) * gain, 0, 255).astype(np.uint8)
+
+        inner = work[36:96, 36:92]
+        gray = cv2.GaussianBlur(cv2.cvtColor(inner, cv2.COLOR_BGR2GRAY).astype(np.float32), (5, 5), 1.2)
+        gx = float(np.mean(np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))))
+        gy = float(np.mean(np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))))
+        length = 11
+        nsr = 0.08 if is_low_light else 0.045
+        psf = np.zeros((length, length), dtype=np.float32)
+        if gx <= gy * 0.56:
+            psf[length // 2, :] = 1.0 / length
+        elif gy < gx * 0.80:
+            psf[:, length // 2] = 1.0 / length
+        else:
+            psf = cv2.getGaussianKernel(length, 2.0) @ cv2.getGaussianKernel(length, 2.0).T
+
+        out = np.zeros_like(work, dtype=np.float32)
+        pad = length
+        for ch_i in range(3):
+            ch = cv2.copyMakeBorder(work[:, :, ch_i].astype(np.float32), pad, pad, pad, pad, cv2.BORDER_REFLECT_101)
+            H, W = ch.shape
+            psf_pad = np.zeros((H, W), dtype=np.float32)
+            psf_pad[:length, :length] = psf
+            psf_pad = np.roll(np.roll(psf_pad, -length // 2, axis=0), -length // 2, axis=1)
+            F_img = np.fft.rfft2(ch)
+            F_psf = np.fft.rfft2(psf_pad)
+            rec = np.fft.irfft2(F_img * np.conj(F_psf) / (np.abs(F_psf) ** 2 + nsr), s=(H, W))
+            out[:, :, ch_i] = rec[pad:-pad, pad:-pad]
+
+        deconv_smooth = cv2.bilateralFilter(np.clip(out, 0, 255).astype(np.uint8), 5, 22, 22)
+        restored = cv2.addWeighted(work, 0.45, deconv_smooth, 0.55, 0)
+        restored_full = cv2.resize(restored, (orig_w, orig_h), interpolation=cv2.INTER_CUBIC)
+        return restored_full if is_bgr else cv2.cvtColor(restored_full, cv2.COLOR_BGR2RGB)
 
     def normalize_crop_for_inference(
         self,
@@ -742,6 +832,24 @@ class EnvironmentNormalizer:
         info = self.analyze(img3, is_bgr=is_bgr)
         if info["is_blank"] or info["regime"] == "clean":
             return img3, info
+
+        if info["is_blurry"] and not info["is_overexposed"]:
+            out = self._wiener_deconvolve_crop(img3, is_low_light=info["is_low_light"], is_bgr=is_bgr)
+            return RestoredCrop(out, raw_crop=img3, env_info=info), info
+
+        if info["is_overexposed"] and info["is_blurry"]:
+            lut = np.array([((i / 255.0) ** 1.95) * 255.0 for i in range(256)], dtype=np.uint8)
+            tm_img = cv2.LUT(img3, lut)
+            out = self._wiener_deconvolve_crop(tm_img, is_low_light=False, is_bgr=is_bgr)
+            return RestoredCrop(out, raw_crop=tm_img, env_info=info), info
+
+        if info["is_low_light"] and not info["is_backlight"] and not info["is_blurry"] and not info["is_color_cast"]:
+            bgr_work = img3 if is_bgr else cv2.cvtColor(img3, cv2.COLOR_RGB2BGR)
+            den = cv2.fastNlMeansDenoisingColored(bgr_work, None, 8, 8, 5, 15)
+            gain = min(3.2, 88.0 / max(float(np.mean(den)), 8.0))
+            lifted_bgr = np.clip(den.astype(np.float32) * gain, 0, 255).astype(np.uint8)
+            out = lifted_bgr if is_bgr else cv2.cvtColor(lifted_bgr, cv2.COLOR_BGR2RGB)
+            return RestoredCrop(out, raw_crop=img3, env_info=info), info
 
         to_lab = cv2.COLOR_BGR2LAB if is_bgr else cv2.COLOR_RGB2LAB
         from_lab = cv2.COLOR_LAB2BGR if is_bgr else cv2.COLOR_LAB2RGB
@@ -780,11 +888,36 @@ class EnvironmentNormalizer:
 
         out = cv2.cvtColor(lab, from_lab)
 
-        if info["is_blurry"] and not info["is_low_light"]:
-            gaussian = cv2.GaussianBlur(out, (3, 3), 1.0)
-            out = cv2.addWeighted(out, 1.30, gaussian, -0.30, 0)
+        if info["is_blurry"]:
+            out = self._wiener_deconvolve_crop(out, is_low_light=False, is_bgr=is_bgr)
 
-        return out, info
+        return RestoredCrop(out, raw_crop=img3, env_info=info), info
+
+
+class RestoredCrop(np.ndarray):
+    """
+    NumPy ndarray subclass carrying the un-deconvolved raw crop alongside the
+    Wiener-restored crop so downstream inference can perform dual-view turbulence fusion
+    while remaining 100% compatible with standard NumPy/OpenCV array operations.
+    """
+
+    def __new__(
+        cls,
+        input_array: np.ndarray,
+        raw_crop: Optional[np.ndarray] = None,
+        env_info: Optional[Dict[str, Any]] = None,
+    ):
+        obj = np.asarray(input_array).view(cls)
+        obj.raw_crop = raw_crop
+        obj.env_info = env_info
+        return obj
+
+    def __array_finalize__(self, obj: Any) -> None:
+        if obj is None:
+            return
+        self.raw_crop = getattr(obj, "raw_crop", None)
+        self.env_info = getattr(obj, "env_info", None)
+
 
 
 @dataclass

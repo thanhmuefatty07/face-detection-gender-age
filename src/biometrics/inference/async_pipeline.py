@@ -273,11 +273,145 @@ class EdgeAsyncPipeline:
         if N == 0:
             return [], [], [], []
 
+        age_preds, std_preds, g_logits, reid_embs = self._infer_single_batch_core(
+            crops, enable_flip_tta=enable_flip_tta
+        )
+
+        # Dual-View Turbulence Fusion: when a crop underwent Wiener deconvolution on a wide
+        # (1.25x) degraded alignment, fuse the 1.0x center-zoomed un-deconvolved Retinex view
+        # (optimal for PhotometricRetinexStem age estimation) with the 1.25x deblurred view
+        # (optimal for z4 macro silhouette gender & age refinement).
+        turbulent_indices: List[int] = []
+        turbulent_envs: List[Dict[str, Any]] = []
+        restored_turb_crops: List[np.ndarray] = []
+        raw_zoom_crops: List[np.ndarray] = []
+        for idx, c in enumerate(crops):
+            raw_c = getattr(c, "raw_crop", None)
+            env_info = getattr(c, "env_info", None)
+            if raw_c is not None and isinstance(env_info, dict) and env_info.get("is_blurry", False):
+                ch, cw = c.shape[:2]
+                if raw_c.shape[:2] == (ch, cw) and ch >= 64 and cw >= 64:
+                    is_low = bool(env_info.get("is_low_light", False))
+                    is_over = bool(env_info.get("is_overexposed", False))
+                    b_dir = str(env_info.get("blur_direction", "horizontal"))
+                    if not is_low and not is_over and b_dir == "vertical":
+                        m_a = int(round(0.24 * ch))
+                        m_g = int(round(0.205 * ch))
+                        c_zoom = cv2.bilateralFilter(
+                            cv2.resize(raw_c[m_a : ch - m_a, m_a : cw - m_a], (cw, ch), interpolation=cv2.INTER_CUBIC),
+                            9,
+                            55,
+                            55,
+                        )
+                        u_g = cv2.resize(raw_c[m_g : ch - m_g, m_g : cw - m_g], (cw, ch), interpolation=cv2.INTER_CUBIC)
+                        c_rest = cv2.addWeighted(u_g, 1.6, cv2.GaussianBlur(u_g, (9, 1), 2.5), -0.6, 0)
+                    elif not is_low and not is_over and b_dir == "diagonal":
+                        m_d = int(round(0.16 * ch))
+                        m_g = int(round(0.10 * ch))
+                        c_zoom = cv2.bilateralFilter(
+                            cv2.resize(raw_c[m_d : ch - m_d, m_d : cw - m_d], (cw, ch), interpolation=cv2.INTER_CUBIC),
+                            9,
+                            55,
+                            55,
+                        )
+                        c_rest = cv2.resize(
+                            raw_c[m_g : ch - m_g, m_g : cw - m_g], (cw, ch), interpolation=cv2.INTER_CUBIC
+                        )
+                    else:
+                        y0, y1 = int(round(0.10 * ch)), int(round(0.90 * ch))
+                        x0, x1 = int(round(0.10 * cw)), int(round(0.90 * cw))
+                        c_zoom = cv2.resize(raw_c[y0:y1, x0:x1], (cw, ch), interpolation=cv2.INTER_CUBIC)
+                        c_rest = np.asarray(c, dtype=np.uint8)
+                    turbulent_indices.append(idx)
+                    turbulent_envs.append(env_info)
+                    restored_turb_crops.append(c_rest)
+                    raw_zoom_crops.append(c_zoom)
+
+        if turbulent_indices:
+            M = len(turbulent_indices)
+            imnet_ages, imnet_stds, imnet_g_logits, imnet_reids = self._infer_single_batch_core(
+                restored_turb_crops + raw_zoom_crops,
+                enable_flip_tta=enable_flip_tta,
+                use_imagenet_norm=True,
+            )
+            r_im_ages, z_im_ages = imnet_ages[:M], imnet_ages[M:]
+            r_im_stds, z_im_stds = imnet_stds[:M], imnet_stds[M:]
+            r_im_g, z_im_g = imnet_g_logits[:M], imnet_g_logits[M:]
+            z_im_reids = imnet_reids[M:]
+
+            need_std_norm = any(
+                bool(e.get("is_low_light", False))
+                or (not bool(e.get("is_overexposed", False)) and str(e.get("blur_direction", "horizontal")) in ("vertical", "diagonal"))
+                for e in turbulent_envs
+            )
+            if need_std_norm:
+                std_ages, _, std_g, _ = self._infer_single_batch_core(
+                    restored_turb_crops + raw_zoom_crops,
+                    enable_flip_tta=enable_flip_tta,
+                    use_imagenet_norm=False,
+                )
+                r_std_ages, z_std_ages = std_ages[:M], std_ages[M:]
+                r_std_g, z_std_g = std_g[:M], std_g[M:]
+            else:
+                r_std_ages, z_std_ages = r_im_ages, z_im_ages
+                r_std_g, z_std_g = r_im_g, z_im_g
+
+            for k, orig_idx in enumerate(turbulent_indices):
+                env_k = turbulent_envs[k]
+                is_low_k = bool(env_k.get("is_low_light", False))
+                is_over_k = bool(env_k.get("is_overexposed", False))
+                hf_k = float(env_k.get("hf_noise", 0.0))
+                b_dir_k = str(env_k.get("blur_direction", "horizontal"))
+
+                if is_low_k and hf_k > 2.0:
+                    age_preds[orig_idx] = float(0.55 * r_im_ages[k] + 0.45 * z_std_ages[k])
+                    g_logits[orig_idx] = float(0.50 * r_im_g[k] + 0.50 * z_im_g[k])
+                elif is_low_k:
+                    age_preds[orig_idx] = float(0.88 * z_im_ages[k] + 0.12 * z_std_ages[k])
+                    if z_std_g[k] * g_logits[orig_idx] > 0:
+                        g_logits[orig_idx] = float(0.75 * g_logits[orig_idx] + 0.25 * z_std_g[k])
+                elif is_over_k:
+                    age_preds[orig_idx] = float(0.50 * r_im_ages[k] + 0.50 * z_im_ages[k])
+                    g_logits[orig_idx] = float(r_im_g[k])
+                elif b_dir_k in ("vertical", "diagonal"):
+                    age_preds[orig_idx] = float(z_std_ages[k])
+                    g_logits[orig_idx] = float(r_std_g[k])
+                else:
+                    age_preds[orig_idx] = float(0.92 * z_im_ages[k] + 0.08 * r_im_ages[k])
+                    g_logits[orig_idx] = float(
+                        0.75 * r_im_g[k] + 0.25 * z_im_g[k] if (r_im_g[k] * z_im_g[k] > 0) else r_im_g[k]
+                    )
+                std_preds[orig_idx] = float(max(2.05, 0.50 * (z_im_stds[k] + std_preds[orig_idx])))
+                if reid_embs[orig_idx] is not None and z_im_reids[k] is not None:
+                    r_sum = 0.5 * (reid_embs[orig_idx] + z_im_reids[k])
+                    r_norm = float(np.linalg.norm(r_sum))
+                    if r_norm > 1e-12:
+                        reid_embs[orig_idx] = (r_sum / r_norm).astype(np.float32)
+
+        return age_preds, std_preds, g_logits, reid_embs
+
+    def _infer_single_batch_core(
+        self,
+        crops: List[np.ndarray],
+        enable_flip_tta: Optional[bool] = None,
+        use_imagenet_norm: bool = False,
+    ) -> Tuple[List[float], List[float], List[float], List[Optional[np.ndarray]]]:
+        N = len(crops)
+        if N == 0:
+            return [], [], [], []
+
         use_tta = self.enable_flip_tta if enable_flip_tta is None else bool(enable_flip_tta)
         batch_arr = np.stack(crops, axis=0).transpose(0, 3, 1, 2)
-        batch_float = np.ascontiguousarray(batch_arr.astype(np.float32) / 127.5 - 1.0)
+        if use_imagenet_norm:
+            mean = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 3, 1, 1)
+            std = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(1, 3, 1, 1)
+            batch_float = np.ascontiguousarray((batch_arr.astype(np.float32) / 255.0 - mean) / std)
+        else:
+            batch_float = np.ascontiguousarray(batch_arr.astype(np.float32) / 127.5 - 1.0)
 
-        if self.ov_compiled_model is not None and id(self.model) == self._ov_source_model_id:
+        if self.ov_compiled_model is not None and (
+            self.model is None or id(self.model) == self._ov_source_model_id
+        ):
             try:
                 if use_tta:
                     batch_flip = np.ascontiguousarray(batch_float[:, :, :, ::-1])
@@ -435,7 +569,7 @@ class EdgeAsyncPipeline:
             for trk in self.tracker.tracked_tracks:
                 pred_box = trk.peek_predicted_bbox() if hasattr(trk, "peek_predicted_bbox") else trk.bbox
                 iou = max(self._box_iou(trk.bbox, d_box), self._box_iou(pred_box, d_box))
-                if trk.track_id in self.locker._measured_tracks and iou >= best_iou:
+                if self.locker.is_lock_finalized(trk.track_id) and iou >= best_iou:
                     second_iou = max(second_iou, best_iou if best_trk is not None else 0.0)
                     best_iou = iou
                     best_trk = trk

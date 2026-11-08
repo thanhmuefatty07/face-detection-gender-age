@@ -174,13 +174,71 @@ def estimate_head_pose_pnp(
         return (0.0, 0.0, 0.0)
 
 
+def regularize_landmarks_5pt(
+    landmarks_5: np.ndarray,
+    is_degraded: bool = False,
+) -> np.ndarray:
+    """
+    Enforces anthropometric craniofacial constraints on 5-point facial landmarks
+    (left eye, right eye, nose tip, left mouth, right mouth).
+    Under motion blur, low light, or raking shadows, detector landmarks often pinch
+    inward horizontally and drift upward, causing Umeyama similarity alignment to
+    over-zoom and clip the hair crown and jawline (which degrades gender & age accuracy).
+    """
+    pts = np.asarray(landmarks_5, dtype=np.float32).copy()
+    if pts.shape != (5, 2) or not np.all(np.isfinite(pts)):
+        return pts
+
+    if pts[0, 0] > pts[1, 0]:
+        pts[[0, 1]] = pts[[1, 0]]
+    if pts[3, 0] > pts[4, 0]:
+        pts[[3, 4]] = pts[[4, 3]]
+
+    eye_mid = 0.5 * (pts[0] + pts[1])
+    mouth_mid = 0.5 * (pts[3] + pts[4])
+    iod = float(np.linalg.norm(pts[1] - pts[0]))
+    emd = float(np.linalg.norm(mouth_mid - eye_mid))
+    if iod < 2.0 or emd < 2.0:
+        return pts
+
+    eye_unit = (pts[1] - pts[0]) / max(iod, 1e-5)
+    min_iod_ratio = 1.08 if is_degraded else 0.78
+    target_iod = max(iod, min_iod_ratio * emd)
+    if iod < target_iod:
+        pts[0] = eye_mid - 0.5 * target_iod * eye_unit
+        pts[1] = eye_mid + 0.5 * target_iod * eye_unit
+        iod = target_iod
+
+    mw = float(np.linalg.norm(pts[4] - pts[3]))
+    min_mw_ratio = 0.85 if is_degraded else 0.65
+    target_mw = max(mw, min_mw_ratio * iod)
+    if mw < target_mw:
+        pts[3] = mouth_mid - 0.5 * target_mw * eye_unit
+        pts[4] = mouth_mid + 0.5 * target_mw * eye_unit
+
+    nose_proj = float(np.dot(pts[2] - eye_mid, eye_unit))
+    max_nose_offset = 0.20 * iod
+    if abs(nose_proj) > max_nose_offset:
+        clamped_proj = float(np.clip(nose_proj, -max_nose_offset, max_nose_offset))
+        pts[2] = pts[2] + (clamped_proj - nose_proj) * eye_unit
+
+    if is_degraded:
+        c_pt = pts.mean(axis=0, keepdims=True)
+        pts = (pts - c_pt) * 1.25 + c_pt + np.array([[0.0, 2.5]], dtype=np.float32)
+
+    return pts
+
+
 class UmeyamaAligner:
     """
     Canonical facial geometry normalizer using Umeyama similarity transform.
-    Standardizes faces to ArcFace 160x160 (or custom size) without non-rigid shear.
+    Standardizes faces to ArcFace 224x224 (or custom size) without non-rigid shear,
+    with anthropometric landmark regularization under optical turbulence.
     """
 
-    def __init__(self, target_size: int = 160):
+    regularize_landmarks_5pt = staticmethod(regularize_landmarks_5pt)
+
+    def __init__(self, target_size: int = 224):
         self.target_size = target_size
         if target_size == 224:
             self.canonical_points = ARCFACE_CANONICAL_224
@@ -191,16 +249,45 @@ class UmeyamaAligner:
         else:
             self.canonical_points = ARCFACE_CANONICAL_112 * (target_size / 112.0)
 
+    @staticmethod
+    def _is_patch_degraded(image: np.ndarray, src_pts: np.ndarray) -> bool:
+        if image is None or image.size == 0 or src_pts.shape != (5, 2):
+            return False
+        h, w = image.shape[:2]
+        if min(h, w) <= 224:
+            return False
+        min_x = max(0, int(np.min(src_pts[:, 0]) - 24))
+        max_x = min(w, int(np.max(src_pts[:, 0]) + 24))
+        min_y = max(0, int(np.min(src_pts[:, 1]) - 24))
+        max_y = min(h, int(np.max(src_pts[:, 1]) + 24))
+        if max_x - min_x < 16 or max_y - min_y < 16:
+            return False
+        roi = image[min_y:max_y, min_x:max_x]
+        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY) if roi.ndim == 3 and roi.shape[2] >= 3 else roi
+        if gray.ndim == 3:
+            gray = gray[:, :, 0]
+        gray_norm = cv2.resize(gray, (160, 160), interpolation=cv2.INTER_LINEAR)
+        mean_l = float(np.mean(gray_norm))
+        g_smooth = cv2.GaussianBlur(gray_norm, (5, 5), 1.3)
+        hf_noise = float(np.std(gray_norm.astype(np.float32) - g_smooth.astype(np.float32)))
+        illum_scale = min(4.2, 120.0 / max(mean_l, 10.0)) if mean_l < 95.0 else 1.0
+        lap_smooth_norm = float(cv2.Laplacian(g_smooth.astype(np.float32) * illum_scale, cv2.CV_32F).var())
+        return bool(lap_smooth_norm < 16.0 or (mean_l < 45.0 and hf_noise > 2.0))
+
     def align(self, image: np.ndarray, landmarks: FaceLandmarks | np.ndarray) -> np.ndarray:
         """
         Warps and aligns face image to canonical reference coordinates.
+        Automatically stabilizes pinched landmarks under motion blur or low light.
         """
         if isinstance(landmarks, FaceLandmarks):
             src_pts = landmarks.points
         else:
             src_pts = np.asarray(landmarks, dtype=np.float32)
 
-        M = umeyama_similarity_transform(src_pts, self.canonical_points)
+        is_deg = self._is_patch_degraded(image, src_pts)
+        reg_pts = regularize_landmarks_5pt(src_pts, is_degraded=is_deg)
+
+        M = umeyama_similarity_transform(reg_pts, self.canonical_points)
         aligned = cv2.warpAffine(
             image,
             M,
@@ -209,3 +296,4 @@ class UmeyamaAligner:
             borderMode=cv2.BORDER_REFLECT_101
         )
         return aligned
+

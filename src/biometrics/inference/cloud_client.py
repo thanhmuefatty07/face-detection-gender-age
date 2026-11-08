@@ -43,14 +43,17 @@ class CloudInferenceClient:
         track_thresh: float = 0.5,
         low_thresh: float = 0.2,
         yunet_model_path: Optional[str | Path] = None,
-        target_size: int = 224,
+        target_size: Optional[int] = None,
         enable_local_fallback: bool = False,
         device: str = "auto",
     ):
         HardwareResourceManager.optimize_process_resources()
         self.server_url = server_url
         self.max_targets = int(max_targets)
-        self.target_size = int(target_size)
+        if target_size is None:
+            self.target_size = 224 if enable_local_fallback else 160
+        else:
+            self.target_size = int(target_size)
         self.enable_local_fallback = bool(enable_local_fallback)
         self.device = device
 
@@ -126,7 +129,7 @@ class CloudInferenceClient:
             for trk in self.tracker.tracked_tracks:
                 pred_box = trk.peek_predicted_bbox() if hasattr(trk, "peek_predicted_bbox") else trk.bbox
                 iou = max(self._box_iou(trk.bbox, d_box), self._box_iou(pred_box, d_box))
-                if trk.track_id in self.locker._measured_tracks and iou >= best_iou:
+                if self.locker.is_lock_finalized(trk.track_id) and iou >= best_iou:
                     second_iou = max(second_iou, best_iou if best_trk is not None else 0.0)
                     best_iou = iou
                     best_trk = trk
@@ -159,7 +162,7 @@ class CloudInferenceClient:
             return []
         edge = self._get_local_edge()
         locked_map = self._match_detections_to_locked_tracks(local_dets)
-        skip_locked = 0 < len(locked_map) < len(local_dets)
+        skip_locked = len(locked_map) > 0
 
         crops_rgb: List[np.ndarray] = []
         env_mults: List[float] = []
@@ -169,31 +172,30 @@ class CloudInferenceClient:
                 continue
             crop_bgr = ld.get("crop")
             if crop_bgr is not None:
-                norm_bgr, env_info = self.env_normalizer.normalize_crop_for_inference(crop_bgr, is_bgr=True)
-                crops_rgb.append(cv2.cvtColor(norm_bgr, cv2.COLOR_BGR2RGB))
+                crop_rgb_raw = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)
+                norm_rgb, env_info = self.env_normalizer.normalize_crop_for_inference(crop_rgb_raw, is_bgr=False)
+                crops_rgb.append(norm_rgb)
                 env_mults.append(float(env_info.get("uncertainty_multiplier", 1.0)))
                 infer_det_indices.append(idx)
 
-        if not crops_rgb:
-            return []
-
-        ages, stds, g_logits, reids = edge._infer_crops(crops_rgb)
         inferred_by_idx: Dict[int, Dict[str, Any]] = {}
-        for i, det_idx in enumerate(infer_det_indices):
-            if i >= len(ages):
-                break
-            g_logit = float(g_logits[i])
-            g_prob = float(1.0 / (1.0 + np.exp(-np.clip(g_logit, -20.0, 20.0))))
-            inferred_by_idx[det_idx] = {
-                "expected_age": float(ages[i]),
-                "aleatoric_std": float(stds[i]) * (env_mults[i] if i < len(env_mults) else 1.0),
-                "gender_logit": g_logit,
-                "gender_prob": g_prob,
-                "reid_embedding": reids[i].tolist() if reids[i] is not None else None,
-            }
+        if crops_rgb:
+            ages, stds, g_logits, reids = edge._infer_crops(crops_rgb)
+            for i, det_idx in enumerate(infer_det_indices):
+                if i >= len(ages):
+                    break
+                g_logit = float(g_logits[i])
+                g_prob = float(1.0 / (1.0 + np.exp(-np.clip(g_logit, -20.0, 20.0))))
+                inferred_by_idx[det_idx] = {
+                    "expected_age": float(ages[i]),
+                    "aleatoric_std": float(stds[i]) * (env_mults[i] if i < len(env_mults) else 1.0),
+                    "gender_logit": g_logit,
+                    "gender_prob": g_prob,
+                    "reid_embedding": reids[i].tolist() if reids[i] is not None else None,
+                }
 
-        if not skip_locked:
-            return [inferred_by_idx[idx] for idx in infer_det_indices if idx in inferred_by_idx]
+        if not skip_locked and len(inferred_by_idx) == len(local_dets):
+            return [inferred_by_idx[idx] for idx in range(len(local_dets))]
 
         results: List[Dict[str, Any]] = []
         for idx in range(len(local_dets)):

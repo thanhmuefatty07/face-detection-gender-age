@@ -11,6 +11,8 @@ kernel.errors.txt
 src/mining/
 notebooks/
 configs/
+scripts/
+tests/unit/
 src/biometrics/estimation/dataset.py
 src/biometrics/estimation/losses.py
 images/

@@ -485,13 +485,18 @@ class BiometricMultiTaskModel(nn.Module):
 
         # Initialize backbone with multi-stage feature extraction
         stage_channels: Tuple[int, int, int] = (192, 384, 768)
+        self.stage_channels_all: List[int] = list(stage_channels)
         if timm is not None:
             try:
                 timm_kwargs: Dict[str, Any] = {"pretrained": pretrained, "features_only": True}
                 if drop_path_rate > 0.0:
                     timm_kwargs["drop_path_rate"] = drop_path_rate
-                self.backbone = timm.create_model(actual_name, **timm_kwargs)
-                ch = self.backbone.feature_info.channels()
+                try:
+                    self.backbone = timm.create_model(actual_name, **timm_kwargs)
+                except Exception:
+                    self.backbone = timm.create_model(actual_name, pretrained=pretrained, features_only=True)
+                ch = list(self.backbone.feature_info.channels())
+                self.stage_channels_all = ch
                 if len(ch) >= 3:
                     stage_channels = (ch[-3], ch[-2], ch[-1])
                 elif len(ch) == 2:
@@ -572,8 +577,18 @@ class BiometricMultiTaskModel(nn.Module):
         if isinstance(self.backbone, FallbackStem):
             s2, s3, s4 = self.backbone(x_photo)
         else:
-            feats = self.backbone(x_photo)
-            if isinstance(feats, (list, tuple)):
+            raw_feats = self.backbone(x_photo)
+            if isinstance(raw_feats, (list, tuple)):
+                feats = []
+                for idx_f, ft in enumerate(raw_feats):
+                    if (
+                        ft.ndim == 4
+                        and idx_f < len(self.stage_channels_all)
+                        and ft.shape[1] != self.stage_channels_all[idx_f]
+                        and ft.shape[-1] == self.stage_channels_all[idx_f]
+                    ):
+                        ft = ft.permute(0, 3, 1, 2).contiguous()
+                    feats.append(ft)
                 if len(feats) >= 3:
                     s2, s3, s4 = feats[-3], feats[-2], feats[-1]
                 elif len(feats) == 2:
@@ -581,7 +596,7 @@ class BiometricMultiTaskModel(nn.Module):
                 else:
                     s2 = s3 = s4 = feats[0]
             else:
-                s2 = s3 = s4 = feats
+                s2 = s3 = s4 = raw_feats
 
         # Multi-Scale Biometric Fusion
         z_fused, z4 = self.fusion(s2, s3, s4)
@@ -613,11 +628,29 @@ class BiometricMultiTaskModel(nn.Module):
 
         # Continuous age expectation
         age_bins_cast = self.age_bins_vec.to(dtype=age_probs.dtype)
-        expected_age = torch.sum(age_probs * age_bins_cast, dim=-1)
+        raw_exp = torch.sum(age_probs * age_bins_cast, dim=-1, keepdim=True)
 
         # Export compatibility: return tuple for TorchScript and ONNX
         if torch.jit.is_tracing() or return_dict is False:
             return age_logits, gender_logit, log_var, reid_emb
+
+        if age_probs.shape[-1] >= 5:
+            pad_p = F.pad(age_probs.unsqueeze(1), (2, 2), mode="replicate").squeeze(1)
+            smooth_p = (
+                0.10 * pad_p[:, :-4]
+                + 0.20 * pad_p[:, 1:-3]
+                + 0.40 * pad_p[:, 2:-2]
+                + 0.20 * pad_p[:, 3:-1]
+                + 0.10 * pad_p[:, 4:]
+            )
+            peak_bins = torch.argmax(smooth_p, dim=-1, keepdim=True).to(dtype=age_probs.dtype)
+            center = 0.55 * peak_bins + 0.45 * raw_exp
+            win = torch.exp(-0.5 * ((age_bins_cast.unsqueeze(0) - center) / 8.5) ** 2)
+            p_focus = (age_probs ** 1.25) * (0.10 + 0.90 * win)
+            p_focus = p_focus / torch.clamp(p_focus.sum(dim=-1, keepdim=True), min=1e-12)
+            expected_age = torch.sum(p_focus * age_bins_cast, dim=-1)
+        else:
+            expected_age = raw_exp.squeeze(-1)
 
         part_mat_probs = self.fine_interval_partition.to(dtype=age_probs.dtype)
         gauss_focus = torch.exp(

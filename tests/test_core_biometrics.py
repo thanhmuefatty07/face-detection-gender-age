@@ -16,12 +16,17 @@ Essential end-to-end verification covering:
 """
 
 from __future__ import annotations
+import sys
 from pathlib import Path
 from unittest.mock import patch
 import cv2
 import numpy as np
 import pytest
 import torch
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
 
 from src.biometrics.runtime import (
     CameraPortInfo,
@@ -40,7 +45,6 @@ from src.biometrics.inference.cloud_client import CloudInferenceClient
 from src.biometrics.pipeline import BiometricPipeline
 
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
 CONVNEXT_PT = ROOT_DIR / "models" / "convnextv2_tiny_biometrics.pt"
 YUNET_ONNX = ROOT_DIR / "models" / "face_detection_yunet_2023mar.onnx"
 
@@ -89,10 +93,11 @@ def test_environment_normalizer_skin_preservation_and_8_regimes():
     out_clean, _ = norm.normalize_crop_for_inference(skin_Crop_blur, is_bgr=True)
     assert np.array_equal(out_clean, skin_Crop_blur)
 
-    # 2. Extreme low light: must lift luminance and suppress read noise
+    # 2. Extreme low light: must lift luminance and suppress read noise without false blur trigger
     dark_crop = (skin_Crop_blur.astype(np.float32) * 0.14).astype(np.uint8)
     out_dark, info_dark = norm.normalize_crop_for_inference(dark_crop, is_bgr=True)
     assert info_dark["is_low_light"] is True
+    assert info_dark["is_blurry"] is False and info_dark["regime"] == "low_light"
     assert float(np.mean(out_dark)) > float(np.mean(dark_crop)) * 1.6
 
     # 3. Raking directional side-light (15% bright, 85% shadow -> highlight_ratio < 0.08 but high hemiface asymmetry)
@@ -112,7 +117,7 @@ def test_environment_normalizer_skin_preservation_and_8_regimes():
     _, info_blue = norm.normalize_crop_for_inference(blue_cast, is_bgr=True)
     assert info_blue["is_color_cast"] is True
 
-    # 5. Overexposed glare, motion blur, blank, grayscale & BGRA inputs
+    # 5. Overexposed glare, motion blur (clean & intermediate read noise), blank, grayscale & BGRA inputs
     glare_crop = np.clip(skin_Crop_blur.astype(np.float32) * 1.45 + 75.0, 0, 255).astype(np.uint8)
     out_glare, info_glare = norm.normalize_crop_for_inference(glare_crop, is_bgr=True)
     assert info_glare["is_overexposed"] is True
@@ -124,6 +129,13 @@ def test_environment_normalizer_skin_preservation_and_8_regimes():
     _, info_blur = norm.normalize_crop_for_inference(blur_crop, is_bgr=True)
     assert info_blur["is_blurry"] is True
     assert info_blur["uncertainty_multiplier"] > 1.0
+
+    noisy_blur_crop = np.clip(
+        blur_crop.astype(np.float32) + rng.normal(0.0, 4.0, size=blur_crop.shape), 0, 255
+    ).astype(np.uint8)
+    info_noisy_blur = norm.analyze(noisy_blur_crop, is_bgr=True)
+    assert 2.2 < info_noisy_blur["hf_noise"] <= 4.5
+    assert info_noisy_blur["is_blurry"] is True
 
     blank_crop = np.zeros((224, 224, 3), dtype=np.uint8)
     assert norm.analyze(blank_crop)["regime"] == "blank"
@@ -565,5 +577,203 @@ def test_macos_darwin_support_and_one_click_launchers():
     for py_file in (ROOT_DIR / "src" / "biometrics").rglob("*.py"):
         content = py_file.read_text(encoding="utf-8")
         assert "mining" not in content, f"{py_file} still references mining!"
+
+
+def test_turbulent_first_shot_lock_and_multi_teacher_distillation():
+    """
+    Verifies:
+    1. First-shot ('1 phát ăn ngay') lock accuracy under severe motion blur (15x15) and
+       compound dark+noisy+blurred turbulence (0.18x luminance + sensor noise + 15x15 blur),
+       plus single-shot lock finalization when a clean frame arrives.
+    2. Anatomical 5-point landmark regularization, YuNet WBF landmark fusion, and SCRFD multi-stride decoding.
+    3. Multi-Teacher Ensemble Knowledge Distillation (fuse_multi_teacher_predictions + BiometricDistillationLoss)
+       with heterogeneous open-source teachers including 512-D relational Re-ID distillation into 64-D student.
+    """
+    from src.biometrics.core.geometry import UmeyamaAligner
+    from src.biometrics.core.types import BoundingBox, FaceDetection, FaceLandmarks
+    from src.biometrics.detection.scrfd_detector import SCRFDFaceDetector
+
+    # 1. Landmark regularization & WBF fusion + SCRFD multi-stride decoding
+    aligner = UmeyamaAligner()
+    assert aligner.target_size == 224
+    jittered_lmks = np.array(
+        [[60.0, 80.0], [140.0, 80.0], [138.0, 112.0], [72.0, 150.0], [128.0, 150.0]],
+        dtype=np.float32,
+    )
+    reg_lmks = UmeyamaAligner.regularize_landmarks_5pt(jittered_lmks, is_degraded=False)
+    assert reg_lmks.shape == (5, 2) and np.all(np.isfinite(reg_lmks))
+    # Regularized nose should move closer to anatomical symmetry center than raw jittered nose
+    eye_mid_x = 0.5 * (jittered_lmks[0, 0] + jittered_lmks[1, 0])
+    assert abs(reg_lmks[2, 0] - eye_mid_x) < abs(jittered_lmks[2, 0] - eye_mid_x)
+
+    det_p = FaceDetection(
+        bbox=BoundingBox(100, 100, 120, 120, 0.90),
+        landmarks=FaceLandmarks(points=jittered_lmks.copy()),
+    )
+    det_s = FaceDetection(
+        bbox=BoundingBox(104, 102, 120, 120, 0.80),
+        landmarks=FaceLandmarks(points=jittered_lmks + 4.0),
+    )
+    fused_det = YuNetFaceDetector._fuse_detections(det_p, det_s)
+    assert np.all(fused_det.landmarks.points > jittered_lmks)
+
+    # Synthetic SCRFD 9-tensor output (3 strides: 8, 16, 32 -> 3 score heads, 3 bbox heads, 3 kps heads)
+    # Include two overlapping high-confidence anchors at stride 32 with swapped left/right eye x-coords to verify WBF + anatomical ordering
+    scrfd_det = SCRFDFaceDetector(confidence_threshold=0.5, nms_threshold=0.4)
+    score_heads, bbox_heads, kps_heads = [], [], []
+    for fh, fw in [(80, 80), (40, 40), (20, 20)]:
+        n_anc = fh * fw * 2
+        scores = np.full((n_anc, 1), 0.05, dtype=np.float32)
+        bboxes = np.full((n_anc, 4), 2.5, dtype=np.float32)
+        kps = np.zeros((n_anc, 10), dtype=np.float32)
+        if fh == 20:
+            scores[42, 0] = 0.94
+            scores[43, 0] = 0.88  # Overlapping second anchor at same grid cell -> fused via WBF
+            # Intentionally reversed left/right eye x-coords (1.2 before -1.2) to test anatomical swap guard
+            kps[42] = np.array([1.2, -1.0, -1.2, -1.0, 0.0, 0.1, 0.9, 1.2, -0.9, 1.2], dtype=np.float32)
+            kps[43] = np.array([-1.0, -1.0, 1.0, -1.0, 0.0, 0.1, -0.8, 1.2, 0.8, 1.2], dtype=np.float32)
+        score_heads.append(scores)
+        bbox_heads.append(bboxes)
+        kps_heads.append(kps)
+    scrfd_decoded = scrfd_det._decode_scrfd_outputs(
+        score_heads + bbox_heads + kps_heads, orig_w=640, orig_h=640, input_size=(640, 640)
+    )
+    assert len(scrfd_decoded) == 1 and scrfd_decoded[0].landmarks.points.shape == (5, 2)
+    assert scrfd_decoded[0].landmarks.points[0, 0] < scrfd_decoded[0].landmarks.points[1, 0]
+    assert scrfd_decoded[0].landmarks.points[3, 0] < scrfd_decoded[0].landmarks.points[4, 0]
+
+    # Multi-frame turbulent entry test on TargetLocker (4 consecutive turbulent frames -> clean frame on Frame 5)
+    locker_turb = TargetLocker()
+    for f_i in range(4):
+        res_t = locker_turb.update(track_id=99, age_pred=34.0, aleatoric_std=4.2, gender_logit=-1.8, has_measurement=True)
+        assert not locker_turb.is_lock_finalized(99), f"Lock finalized prematurely on turbulent frame {f_i + 1}"
+    # Frame 5: sharp measurement arrives (std = 1.9 <= 3.50) -> upgrades lock and seals permanently
+    res_clean = locker_turb.update(track_id=99, age_pred=20.0, aleatoric_std=1.9, gender_logit=3.2, has_measurement=True)
+    assert locker_turb.is_lock_finalized(99)
+    assert res_clean["locked_age_interval"] == "18-21"
+    assert res_clean["locked_gender"] == "Female"
+    # Frame 6: noisy spike after finalization -> must NEVER jump interval or gender
+    res_post = locker_turb.update(track_id=99, age_pred=55.0, aleatoric_std=3.8, gender_logit=-4.0, has_measurement=True)
+    assert res_post["locked_age_interval"] == "18-21"
+    assert res_post["locked_gender"] == "Female"
+
+    # When 5 consecutive refinement attempts all stay turbulent (> 3.50), lock finalizes on Frame 6
+    # and must NOT jump if a sharp measurement arrives later on Frame 7
+    for f_i in range(6):
+        locker_turb.update(track_id=100, age_pred=33.0, aleatoric_std=4.2, gender_logit=-2.2, has_measurement=True)
+    assert locker_turb.is_lock_finalized(100)
+    res_sealed = locker_turb.update(track_id=100, age_pred=19.0, aleatoric_std=1.4, gender_logit=3.5, has_measurement=True)
+    assert res_sealed["locked_age_interval"] == "31-35"
+    assert res_sealed["locked_gender"] == "Male"
+
+    # 2. First-shot lock accuracy under severe motion blur and compound dark+noisy+blurred turbulence
+    syn = SyntheticMultiTargetStream(width=640, height=480, num_targets=3)
+    _, clean_frame = syn.read()
+    k_motion = np.zeros((15, 15), dtype=np.float32)
+    k_motion[7, :] = 1.0 / 15.0
+    blur_frame = cv2.filter2D(clean_frame, -1, k_motion)
+
+    np.random.seed(42)
+    dark_blur_frame = np.clip(
+        cv2.filter2D(
+            clean_frame.astype(np.float32) * 0.18 + np.random.normal(0.0, 12.0, clean_frame.shape),
+            -1,
+            k_motion,
+        ),
+        0,
+        255,
+    ).astype(np.uint8)
+
+    STrack.reset_counter()
+    edge_blur = EdgeAsyncPipeline(device="auto", enable_flip_tta=True)
+    res_blur_f1 = sorted(edge_blur.process_frame(blur_frame), key=lambda r: r["bbox"][0])
+    assert len(res_blur_f1) == 3
+    for r in res_blur_f1:
+        assert r["locked_gender"] == "Female", f"Motion blur first-shot gender error: {r}"
+        assert r["locked_age_interval"] == "18-21", f"Motion blur first-shot age interval error: {r}"
+        # Turbulent Frame 1 lock has elevated uncertainty (> 3.25), so it awaits 1 clean confirmation frame
+        assert not edge_blur.locker.is_lock_finalized(r["track_id"])
+
+    # Frame 2: clean frame arrives -> lock upgrades/confirms and becomes permanently finalized
+    res_blur_f2 = sorted(edge_blur.process_frame(clean_frame), key=lambda r: r["bbox"][0])
+    assert len(res_blur_f2) == 3
+    for r in res_blur_f2:
+        assert r["locked_gender"] == "Female"
+        assert r["locked_age_interval"] == "18-21"
+        assert edge_blur.locker.is_lock_finalized(r["track_id"])
+
+    STrack.reset_counter()
+    edge_dark_blur = EdgeAsyncPipeline(device="auto", enable_flip_tta=True)
+    res_db_f1 = sorted(edge_dark_blur.process_frame(dark_blur_frame), key=lambda r: r["bbox"][0])
+    assert len(res_db_f1) == 3
+    for r in res_db_f1:
+        assert r["locked_gender"] == "Female", f"Compound dark+blur first-shot gender error: {r}"
+        assert r["locked_age_interval"] == "18-21", f"Compound dark+blur first-shot age interval error: {r}"
+
+    # 3. Multi-Teacher Ensemble Knowledge Distillation (heterogeneous teachers + 512-D relational Re-ID)
+    if (ROOT_DIR / "src" / "biometrics" / "estimation" / "losses.py").exists():
+        from src.biometrics.estimation.losses import BiometricDistillationLoss, fuse_multi_teacher_predictions
+
+        B = 4
+        student_preds = {
+            "age_logits": torch.randn(B, 101, requires_grad=True),
+            "age_probs": torch.softmax(torch.randn(B, 101), dim=-1),
+            "fine_interval_logits": torch.randn(B, 23, requires_grad=True),
+            "gender_logit": torch.randn(B, requires_grad=True),
+            "reid_embedding": torch.randn(B, 64, requires_grad=True),
+        }
+        teacher_convnext_base = {
+            "age_logits": torch.randn(B, 101),
+            "fine_interval_logits": torch.randn(B, 23),
+            "gender_logit": torch.tensor([3.2, -2.8, 2.9, -3.1]),
+            "aleatoric_std": torch.tensor([1.4, 1.6, 1.5, 1.7]),
+            "reid_embedding": torch.randn(B, 64),
+            "teacher_weight": 1.2,
+        }
+        teacher_swin_mivolo = {
+            "age_logits": torch.randn(B, 101),
+            "fine_interval_logits": torch.randn(B, 23),
+            "gender_logit": torch.tensor([2.8, -3.0, 2.5, -2.7]),
+            "aleatoric_std": torch.tensor([2.8, 1.2, 3.1, 1.3]),
+            "reid_embedding": torch.randn(B, 512),  # 512-D ArcFace/MiVOLO relational teacher
+            "teacher_weight": 1.0,
+        }
+        fused_t = fuse_multi_teacher_predictions([teacher_convnext_base, teacher_swin_mivolo])
+        assert "age_probs" in fused_t and "teacher_age_agreement" in fused_t
+        assert "teacher_gender_consensus" in fused_t and "teacher_reid_sim_matrix" in fused_t
+        assert fused_t["teacher_reid_sim_matrix"].shape == (B, B)
+
+        kd_loss_fn = BiometricDistillationLoss()
+        targets = {
+            "age_mask": torch.ones(B),
+            "gender_mask": torch.tensor([1.0, 1.0, 0.0, 0.0]),  # 2 missing-gender samples to impute
+            "dimorphism_weight": torch.ones(B),
+        }
+        total_kd, kd_metrics = kd_loss_fn(student_preds, [teacher_convnext_base, teacher_swin_mivolo], targets=targets)
+        assert torch.isfinite(total_kd) and float(total_kd.item()) > 0.0
+        assert kd_metrics["kd_num_teachers"] == 2.0
+        assert kd_metrics["kd_imputed_gender_count"] == 2.0
+        total_kd.backward()
+        assert student_preds["age_logits"].grad is not None
+        assert student_preds["reid_embedding"].grad is not None
+
+    nb_file = ROOT_DIR / "notebooks" / "training" / "kaggle_training_convnextv2.ipynb"
+    if nb_file.exists():
+        import ast
+        import json
+
+        nb_json = json.loads(nb_file.read_text(encoding="utf-8"))
+        cell5_src = "".join(nb_json["cells"][5]["source"])
+        tree = ast.parse(cell5_src)
+        ddp_code = [
+            n.args[0].value
+            for n in ast.walk(tree)
+            if isinstance(n, ast.Call) and getattr(n.func, "attr", None) == "write"
+        ][0]
+        compile(ddp_code, "train_ddp.py", "exec")
+        assert "for t_idx, t_backbone_name in enumerate(TEACHER_ENSEMBLE_BACKBONES):" in ddp_code
+        assert "precompute_teacher_targets_and_refine_dataset(trained_teachers," in ddp_code
+        assert '"teacher_age_agreement"' in ddp_code and '"teacher_gender_consensus"' in ddp_code
+
 
 

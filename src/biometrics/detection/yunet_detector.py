@@ -134,8 +134,41 @@ class YuNetFaceDetector(FaceDetectorBase):
         inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
         return float(inter / (a_area + b_area - inter + 1e-6))
 
+    @staticmethod
+    def _fuse_detections(primary: FaceDetection, secondary: FaceDetection) -> FaceDetection:
+        """
+        Confidence-Weighted Box & 5-Point Landmark Fusion (WBF).
+        When an enhanced or multi-scale pass overlaps the same face with comparable or
+        higher confidence, fuses bounding box coordinates and 5-point landmarks weighted
+        by confidence^3 so noisy/shadowed landmarks are refined instead of discarded.
+        """
+        c1 = max(1e-4, float(primary.bbox.confidence))
+        c2 = max(1e-4, float(secondary.bbox.confidence))
+        w1 = c1 ** 3
+        w2 = c2 ** 3
+        w_sum = w1 + w2
+
+        bx = (w1 * primary.bbox.x + w2 * secondary.bbox.x) / w_sum
+        by = (w1 * primary.bbox.y + w2 * secondary.bbox.y) / w_sum
+        bw = (w1 * primary.bbox.width + w2 * secondary.bbox.width) / w_sum
+        bh = (w1 * primary.bbox.height + w2 * secondary.bbox.height) / w_sum
+        conf = max(c1, c2)
+
+        fused_bbox = BoundingBox(x=float(bx), y=float(by), width=float(bw), height=float(bh), confidence=float(conf))
+        if primary.landmarks is not None and secondary.landmarks is not None:
+            pts = (w1 * primary.landmarks.points + w2 * secondary.landmarks.points) / w_sum
+            fused_lms = FaceLandmarks(points=pts.astype(np.float32))
+        else:
+            fused_lms = primary.landmarks if primary.landmarks is not None else secondary.landmarks
+
+        return FaceDetection(
+            bbox=fused_bbox,
+            landmarks=fused_lms,
+            detector_name=primary.detector_name,
+        )
+
     def _nms_and_rank(self, detections: List[FaceDetection]) -> List[FaceDetection]:
-        """Applies IoU Non-Maximum Suppression across multi-scale detections and ranks by prominence."""
+        """Applies IoU Non-Maximum Suppression with WBF landmark refinement across detections."""
         if len(detections) <= 1:
             return detections
 
@@ -147,8 +180,17 @@ class YuNetFaceDetector(FaceDetectorBase):
         )
         kept: List[FaceDetection] = []
         for cand in scored:
-            if all(self._compute_iou(cand, k) <= self.nms_threshold for k in kept):
+            overlap_idx = -1
+            best_iou = self.nms_threshold
+            for idx, k in enumerate(kept):
+                iou = self._compute_iou(cand, k)
+                if iou > best_iou:
+                    best_iou = iou
+                    overlap_idx = idx
+            if overlap_idx < 0:
                 kept.append(cand)
+            elif best_iou >= 0.55 and float(cand.bbox.confidence) >= 0.85 * float(kept[overlap_idx].bbox.confidence):
+                kept[overlap_idx] = self._fuse_detections(kept[overlap_idx], cand)
         return kept
 
     def detect(self, image: np.ndarray) -> List[FaceDetection]:
@@ -206,13 +248,14 @@ class YuNetFaceDetector(FaceDetectorBase):
                     if all(self._compute_iou(cand, k) <= self.nms_threshold for k in results):
                         results.append(cand)
 
-            # 3. Multi-environment photometric enhancement pass (dark/backlit/glare/color-cast):
-            #    Recovers shadowed or backlit faces even if a bright foreground face was already found.
+            # 3. Multi-environment photometric enhancement pass (dark/backlit/glare/color-cast/blur):
+            #    Recovers shadowed or backlit faces AND refines low-confidence noisy landmarks via WBF.
             has_lighting_stress = bool(
                 env_info["is_low_light"]
                 or env_info["is_backlight"]
                 or env_info["is_overexposed"]
                 or env_info["is_color_cast"]
+                or env_info["is_blurry"]
             )
             if self.enable_env_enhancement and (has_lighting_stress or (not results and env_info["regime"] != "clean")):
                 enhanced_img, _ = self.env_normalizer.normalize_frame_for_detection(work_img)
@@ -223,11 +266,21 @@ class YuNetFaceDetector(FaceDetectorBase):
                     conf_thresh=max(0.42, self.confidence_threshold * 0.85),
                 )
                 for cand in env_dets:
-                    if all(self._compute_iou(cand, k) <= self.nms_threshold for k in results):
+                    overlap_idx = -1
+                    best_iou = self.nms_threshold
+                    for idx, k in enumerate(results):
+                        iou = self._compute_iou(cand, k)
+                        if iou > best_iou:
+                            best_iou = iou
+                            overlap_idx = idx
+                    if overlap_idx < 0:
                         results.append(cand)
+                    elif float(cand.bbox.confidence) > float(results[overlap_idx].bbox.confidence):
+                        results[overlap_idx] = self._fuse_detections(cand, results[overlap_idx])
 
             if results:
                 return self._nms_and_rank(results)
+
 
             # For small pre-cropped synthetic test images (e.g., 160x160 or 224x224 in unit tests)
             # that are non-blank, allow morphological landmark locator fallback
