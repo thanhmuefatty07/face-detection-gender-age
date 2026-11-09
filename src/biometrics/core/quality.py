@@ -220,30 +220,58 @@ class ExtremeQualityAuditor:
         if lab_img is None or lab_img.size == 0 or lab_img.ndim != 3:
             return 28.0, "Type_III_Intermediate"
         h, w = lab_img.shape[:2]
-        y0, y1 = int(0.50 * h), max(int(0.50 * h) + 1, int(0.75 * h))
-        lx0, lx1 = int(0.18 * w), max(int(0.18 * w) + 1, int(0.40 * w))
-        rx0, rx1 = int(0.60 * w), max(int(0.60 * w) + 1, int(0.82 * w))
-        l_patch = lab_img[y0:y1, lx0:lx1].astype(np.float64)
-        r_patch = lab_img[y0:y1, rx0:rx1].astype(np.float64)
-        if l_patch.size > 0 and r_patch.size > 0:
-            l_med = 0.5 * (float(np.median(l_patch[:, :, 0])) + float(np.median(r_patch[:, :, 0])))
-            l_bright = max(float(np.percentile(l_patch[:, :, 0], 80)), float(np.percentile(r_patch[:, :, 0], 80)))
-            shade_span = max(0.0, l_bright - l_med)
-            l_cv = l_med + (0.85 * shade_span if shade_span > 1.5 else 0.0)
-            a_cv = 0.5 * (float(np.median(l_patch[:, :, 1])) + float(np.median(r_patch[:, :, 1])))
-            b_cv = 0.5 * (float(np.median(l_patch[:, :, 2])) + float(np.median(r_patch[:, :, 2])))
+        cy0, cy1 = int(0.48 * h), max(int(0.48 * h) + 1, int(0.68 * h))
+        lx0, lx1 = int(0.32 * w), max(int(0.32 * w) + 1, int(0.46 * w))
+        rx0, rx1 = int(0.54 * w), max(int(0.54 * w) + 1, int(0.68 * w))
+        fy0, fy1 = int(0.24 * h), max(int(0.24 * h) + 1, int(0.38 * h))
+        fx0, fx1 = int(0.38 * w), max(int(0.38 * w) + 1, int(0.62 * w))
+        l_patch = lab_img[cy0:cy1, lx0:lx1].reshape(-1, 3).astype(np.float64)
+        r_patch = lab_img[cy0:cy1, rx0:rx1].reshape(-1, 3).astype(np.float64)
+        f_patch = lab_img[fy0:fy1, fx0:fx1].reshape(-1, 3).astype(np.float64)
+        patches = [p for p in (l_patch, r_patch, f_patch) if p.size >= 3]
+        skin_pool = np.concatenate(patches, axis=0) if patches else lab_img.reshape(-1, 3).astype(np.float64)
+
+        l_all = skin_pool[:, 0] * (100.0 / 255.0)
+        a_all = skin_pool[:, 1] - 128.0
+        b_all = skin_pool[:, 2] - 128.0
+
+        valid = (l_all > 15.0) & (l_all < 92.0) & (b_all > 2.0) & (a_all > 0.0)
+        if int(np.sum(valid)) >= 12:
+            l_vals = l_all[valid]
+            a_vals = a_all[valid]
+            b_vals = b_all[valid]
+            l_med = float(np.median(l_vals))
+            l_p75 = float(np.percentile(l_vals, 75))
+            l_cie = 0.72 * l_med + 0.28 * l_p75
+            a_cie = float(np.median(a_vals))
+            b_cie = float(np.median(b_vals))
         else:
-            l_cv = float(np.median(lab_img[:, :, 0]))
-            a_cv = float(np.median(lab_img[:, :, 1]))
-            b_cv = float(np.median(lab_img[:, :, 2]))
-        l_cie = l_cv * (100.0 / 255.0)
-        a_cie = a_cv - 128.0
-        b_cie = b_cv - 128.0
+            l_med = float(np.median(l_all))
+            l_p75 = float(np.percentile(l_all, 75))
+            l_cie = 0.75 * l_med + 0.25 * l_p75
+            a_cie = float(np.median(a_all))
+            b_cie = float(np.median(b_all))
+
+        roi_l = lab_img[
+            int(0.20 * h) : max(int(0.20 * h) + 1, int(0.80 * h)),
+            int(0.25 * w) : max(int(0.25 * w) + 1, int(0.75 * w)),
+            0,
+        ].astype(np.float64) * (100.0 / 255.0)
+        if roi_l.size > 0 and float(np.std(roi_l)) > 1.5:
+            roi_p90 = float(np.percentile(roi_l, 90))
+            if 22.0 < roi_p90 < 64.0:
+                illum_gain = min(1.26, 64.0 / roi_p90)
+                l_cie = min(88.0, l_cie * illum_gain)
+
         chroma_ab = math.hypot(a_cie, b_cie)
-        b_phys = 12.0 + 10.0 * math.exp(-((l_cie - 55.0) ** 2) / (2.0 * 18.0 * 18.0))
-        alpha = min(1.0, max(0.0, (chroma_ab - 1.5) / 6.0))
-        b_eff = max(8.0, alpha * max(b_cie, 8.0) + (1.0 - alpha) * b_phys)
-        ita_deg = math.degrees(math.atan((l_cie - 50.0) / b_eff))
+        if b_cie >= 4.0 and int(np.sum(valid)) >= 12:
+            b_eff = b_cie + 0.20 * max(0.0, a_cie)
+        else:
+            b_reg = 10.0 + 8.0 * math.exp(-((l_cie - 55.0) ** 2) / (2.0 * 18.0 * 18.0))
+            alpha = min(1.0, max(0.0, (chroma_ab - 1.5) / 6.0)) if b_cie > 0.0 else 0.0
+            b_eff = max(6.0, alpha * max(b_cie, 6.0) + (1.0 - alpha) * b_reg)
+
+        ita_deg = math.degrees(math.atan2(l_cie - 50.0, b_eff))
         if ita_deg > 55.0:
             group = "Type_I_Very_Light"
         elif ita_deg > 41.0:

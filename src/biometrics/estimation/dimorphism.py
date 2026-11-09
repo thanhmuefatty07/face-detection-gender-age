@@ -89,3 +89,67 @@ def calculate_ethnic_aging_offset(age: float, ethnicity: str) -> float:
             return 1.5   # Solar elastosis progression
         return 0.0
     return 0.0
+
+
+class FacialDimorphismEngine:
+    """
+    Extracts scale-invariant craniofacial structural ratios from 5-point landmarks
+    normalized by the crop/face box width so unscaled source coordinates never distort ipd.
+    """
+
+    @staticmethod
+    def extract_structural_ratios(
+        landmarks,
+        box_width: float = 224.0,
+        box_height: float = 224.0,
+        face_box=None,
+    ) -> Dict[str, float]:
+        import numpy as np
+
+        if face_box is not None:
+            fb = np.asarray(face_box, dtype=np.float64).ravel()
+            if fb.size >= 4:
+                bw = abs(float(fb[2] - fb[0])) if fb[2] > fb[0] else float(fb[2])
+                bh = abs(float(fb[3] - fb[1])) if fb[3] > fb[1] else float(fb[3])
+                if bw > 1.0:
+                    box_width = bw
+                if bh > 1.0:
+                    box_height = bh
+
+        pts = np.asarray(landmarks, dtype=np.float64).reshape(5, 2)
+        max_coord = float(np.max(np.abs(pts))) if pts.size > 0 else 0.0
+        eff_w = max(float(box_width), max_coord * 1.10, 1.0)
+        eff_h = max(float(box_height), max_coord * 1.10, 1.0)
+
+        l_eye, r_eye, nose, l_mouth, r_mouth = pts[0], pts[1], pts[2], pts[3], pts[4]
+        raw_ipd = float(np.linalg.norm(r_eye - l_eye))
+        ipd_norm = raw_ipd / eff_w
+
+        eye_mid = 0.5 * (l_eye + r_eye)
+        mouth_mid = 0.5 * (l_mouth + r_mouth)
+        emd = float(np.linalg.norm(mouth_mid - eye_mid))
+        emd_norm = emd / eff_h
+        mouth_width = float(np.linalg.norm(r_mouth - l_mouth))
+        mouth_ipd_ratio = mouth_width / max(raw_ipd, 1e-6)
+        fwhr_proxy = raw_ipd / max(emd, 1e-6)
+        bilateral_sym = 1.0 - min(
+            1.0,
+            abs(float(nose[0] - l_eye[0]) - float(r_eye[0] - nose[0])) / max(raw_ipd, 1e-6),
+        )
+        return {
+            "ipd": round(ipd_norm, 4),
+            "ipd_norm": round(ipd_norm, 4),
+            "ipd_px_224": round(ipd_norm * 224.0, 2),
+            "emd_norm": round(emd_norm, 4),
+            "mouth_ipd_ratio": round(mouth_ipd_ratio, 4),
+            "fwhr_proxy": round(fwhr_proxy, 4),
+            "bilateral_symmetry": round(bilateral_sym, 4),
+        }
+
+    @staticmethod
+    def compute_dimorphism_weight(ratios: Dict[str, float], age: float = 25.0) -> float:
+        base_w = calculate_sexual_dimorphism_weight(age)
+        sym = float(ratios.get("bilateral_symmetry", 0.9))
+        return round(float(max(0.25, min(1.0, base_w * (0.85 + 0.15 * sym)))), 4)
+
+
