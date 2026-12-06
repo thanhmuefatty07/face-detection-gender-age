@@ -16,6 +16,25 @@ cd "$ROOT_DIR" || exit 1
 export PATH="/opt/homebrew/bin:/usr/local/bin:/Library/Frameworks/Python.framework/Versions/3.12/bin:/Library/Frameworks/Python.framework/Versions/3.11/bin:/Library/Frameworks/Python.framework/Versions/3.10/bin:$HOME/.pyenv/shims:$HOME/miniconda3/bin:$HOME/anaconda3/bin:$PATH"
 export PYTHONIOENCODING="utf-8"
 export OPENCV_LOG_LEVEL="OFF"
+export OPENCV_VIDEOIO_DEBUG="0"
+
+# Bootstrap Apple Silicon P-core / CPU thread budgets BEFORE Python imports cv2/numpy/torch
+if [ "$(uname -s)" = "Darwin" ]; then
+    P_CORES="$(sysctl -n hw.perflevel0.physicalcpu 2>/dev/null || true)"
+    case "$P_CORES" in
+        ''|*[!0-9]*|0) P_CORES="$(sysctl -n hw.physicalcpu 2>/dev/null || true)" ;;
+    esac
+    case "$P_CORES" in
+        ''|*[!0-9]*|0) P_CORES="8" ;;
+    esac
+    export OMP_NUM_THREADS="${OMP_NUM_THREADS:-$P_CORES}"
+    export VECLIB_MAXIMUM_THREADS="${VECLIB_MAXIMUM_THREADS:-$P_CORES}"
+    export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-$P_CORES}"
+    export MKL_NUM_THREADS="${MKL_NUM_THREADS:-$P_CORES}"
+    export NUMEXPR_NUM_THREADS="${NUMEXPR_NUM_THREADS:-$P_CORES}"
+fi
+export OMP_WAIT_POLICY="${OMP_WAIT_POLICY:-PASSIVE}"
+export KMP_BLOCKTIME="${KMP_BLOCKTIME:-0}"
 
 echo "========================================================================"
 echo "  BIOMETRIC TARGET LOCKER - ONE-CLICK LAUNCHER (macOS / Linux)"
@@ -131,7 +150,9 @@ if [ ! -f "$ROOT_DIR/models/face_detection_yunet_2023mar.onnx" ]; then
         "https://github.com/thanhmuefatty07/face-detection-gender-age/raw/main/models/face_detection_yunet_2023mar.onnx"
 fi
 
-if [ ! -f "$ROOT_DIR/models/convnextv2_tiny_biometrics.pt" ]; then
+if [ -f "$ROOT_DIR/models/chronos_hybridnet_v1_base/manifest.json" ]; then
+    echo "[3.5/4] CHRONOS-HybridNet V1-Base sharded FP16 weights ready."
+elif [ ! -f "$ROOT_DIR/models/convnextv2_tiny_biometrics.pt" ]; then
     echo "[3.5/4] Downloading ConvNeXt-V2 Tiny biometric model..."
     curl -L --fail -o "$ROOT_DIR/models/convnextv2_tiny_biometrics.pt" \
         "https://github.com/thanhmuefatty07/face-detection-gender-age/raw/main/models/convnextv2_tiny_biometrics.pt"

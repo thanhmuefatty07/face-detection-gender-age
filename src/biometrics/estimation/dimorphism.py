@@ -16,7 +16,7 @@ import math
 from typing import Tuple, Dict
 
 
-from .intervals import (
+from .intervals import (  # noqa: F401
     FINE_AGE_INTERVALS,
     NUM_FINE_AGE_INTERVALS,
     get_fine_interval_for_age,

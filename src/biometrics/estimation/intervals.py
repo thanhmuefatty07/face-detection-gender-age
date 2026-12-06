@@ -21,7 +21,7 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -59,6 +59,7 @@ FINE_AGE_INTERVALS: List[Tuple[str, int, int]] = [
 ]
 
 NUM_FINE_AGE_INTERVALS: int = len(FINE_AGE_INTERVALS)
+NUM_FINE_INTERVALS: int = NUM_FINE_AGE_INTERVALS
 
 FINE_INTERVAL_NAME_TO_IDX: Dict[str, int] = {
     name: idx for idx, (name, _, _) in enumerate(FINE_AGE_INTERVALS)
@@ -68,6 +69,7 @@ FINE_INTERVAL_CENTERS: np.ndarray = np.array(
     [0.5 * (low + high) for _, low, high in FINE_AGE_INTERVALS],
     dtype=np.float32,
 )
+FINE_AGE_INTERVAL_MIDPOINTS: np.ndarray = FINE_INTERVAL_CENTERS
 
 # Common Adience benchmark typo corrections documented in Levi & Hassner (CVPR 2015)
 ADIENCE_TYPO_MAP: Dict[Tuple[int, int], Tuple[int, int]] = {

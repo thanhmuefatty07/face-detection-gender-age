@@ -24,10 +24,12 @@ try:
 except Exception:
     pass
 
-import cv2
+# Bootstrap thread env vars via .runtime BEFORE importing cv2/numpy/torch/pipeline
+from .runtime import CameraPortScanner, ThreadedCameraStream, HardwareResourceManager  # noqa: E402
 
-from .pipeline import BiometricPipeline
-from .runtime import CameraPortScanner, ThreadedCameraStream, HardwareResourceManager
+import cv2  # noqa: E402
+
+from .pipeline import BiometricPipeline  # noqa: E402
 
 
 def main():
@@ -36,7 +38,12 @@ def main():
     parser.add_argument("--webcam", type=str, default=None, help="Webcam device ID ('auto', '0', '1'...) or stream")
     parser.add_argument("--list-cameras", action="store_true", help="Scan and list available camera ports")
     parser.add_argument("--engine", type=str, choices=["yunet", "scrfd"], default="yunet", help="Detection engine")
-    parser.add_argument("--checkpoint", type=str, default="models/convnextv2_tiny_biometrics.pt", help="Path to ConvNeXt-V2 checkpoint")
+    parser.add_argument(
+        "--checkpoint",
+        type=str,
+        default=None,
+        help="Path to CHRONOS-HybridNet V1-Base sharded dir/manifest.json or legacy .pt checkpoint (default: auto)",
+    )
     parser.add_argument("--device", type=str, default="auto", help="Execution device ('auto', 'cpu', 'cuda')")
     parser.add_argument("--target-size", type=int, default=224, help="Canonical Umeyama alignment resolution (default: 224)")
     parser.add_argument("--no-audit", action="store_true", help="Disable extreme quality auditing")
@@ -53,12 +60,18 @@ def main():
 
     default_yunet = "models/face_detection_yunet_2023mar.onnx"
     det_model = default_yunet if (args.engine == "yunet" and Path(default_yunet).exists()) else None
+    ckpt_path = args.checkpoint
+    if ckpt_path is None:
+        from .estimation.checkpoint import resolve_default_biometric_checkpoint
+
+        resolved_p, _ = resolve_default_biometric_checkpoint(Path("models"), prefer_backbone="auto")
+        ckpt_path = str(resolved_p) if resolved_p is not None else "models/convnextv2_tiny_biometrics.pt"
 
     pipeline = BiometricPipeline(
         detector_engine=args.engine,
         detector_model_path=det_model,
         enable_quality_audit=not args.no_audit,
-        checkpoint_path=args.checkpoint,
+        checkpoint_path=ckpt_path,
         target_size=args.target_size,
         device=args.device,
     )

@@ -230,7 +230,7 @@ class ContinuousLDLEngine:
         Uses the expected age to anchor the canonical interval while computing the
         probability mass within that interval (plus MAP check when distribution is multimodal).
         """
-        from .intervals import FINE_AGE_INTERVALS, get_fine_interval_for_age
+        from .intervals import get_fine_interval_for_age
         interval_probs = self.integrate_to_fine_intervals(dist)
         mu = self.expected_age(dist)
         name, idx, low, high = get_fine_interval_for_age(mu)

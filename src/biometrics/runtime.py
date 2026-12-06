@@ -8,11 +8,10 @@ and blur normalization, and multi-backend camera port auto-discovery with zero-l
 
 from __future__ import annotations
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import gc
 import math
 import os
-import platform
 import subprocess
 import sys
 import threading
@@ -23,9 +22,80 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 os.environ.setdefault("OPENCV_LOG_LEVEL", "OFF")
 os.environ.setdefault("OPENCV_VIDEOIO_DEBUG", "0")
 
-import cv2
-import numpy as np
-import torch
+
+def detect_bootstrap_thread_budget() -> int:
+    """
+    Pure-stdlib pre-import CPU thread budget detection.
+    On Apple Silicon macOS (Darwin), queries `hw.perflevel0.physicalcpu` (Performance cores,
+    e.g., 8 on M1 Pro) so OpenMP/Accelerate/OpenBLAS/MKL/NumExpr never oversubscribe onto
+    Efficiency cores when native libraries initialize on first import.
+    """
+    if sys.platform == "darwin":
+        for key in ("hw.perflevel0.physicalcpu", "hw.physicalcpu"):
+            try:
+                res = subprocess.run(
+                    ["sysctl", "-n", key],
+                    capture_output=True,
+                    text=True,
+                    timeout=1.5,
+                )
+                val = res.stdout.strip()
+                if res.returncode == 0 and val.isdigit() and int(val) > 0:
+                    return int(val)
+            except Exception:
+                continue
+    return max(1, int(os.cpu_count() or 4))
+
+
+_THREAD_BOOTSTRAP_KEYS = (
+    "OMP_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "OMP_WAIT_POLICY",
+    "KMP_BLOCKTIME",
+)
+
+
+def bootstrap_process_thread_env(
+    env: Optional[Dict[str, str]] = None,
+    force: bool = False,
+) -> int:
+    """
+    Sets native BLAS/OpenMP/Accelerate thread environment variables BEFORE importing
+    `cv2`, `numpy`, or `torch`. Safe to call multiple times; preserves explicit non-empty
+    user overrides unless `force=True`, and avoids spawning redundant `sysctl` subprocesses
+    when all thread env vars are already populated (e.g., by `run.command`).
+    """
+    target_env = os.environ if env is None else env
+    if not force and all(str(target_env.get(k, "")).strip() for k in _THREAD_BOOTSTRAP_KEYS):
+        omp_val = str(target_env.get("OMP_NUM_THREADS", "")).strip()
+        if omp_val.isdigit() and int(omp_val) > 0:
+            return int(omp_val)
+
+    threads = detect_bootstrap_thread_budget()
+    thread_str = str(threads)
+    defaults = {
+        "OMP_NUM_THREADS": thread_str,
+        "VECLIB_MAXIMUM_THREADS": thread_str,
+        "OPENBLAS_NUM_THREADS": thread_str,
+        "MKL_NUM_THREADS": thread_str,
+        "NUMEXPR_NUM_THREADS": thread_str,
+        "OMP_WAIT_POLICY": "PASSIVE",
+        "KMP_BLOCKTIME": "0",
+    }
+    for k, v in defaults.items():
+        if force or not str(target_env.get(k, "")).strip():
+            target_env[k] = v
+    return threads
+
+
+bootstrap_process_thread_env()
+
+import cv2  # noqa: E402
+import numpy as np  # noqa: E402
+import torch  # noqa: E402
 
 
 @contextmanager
@@ -63,6 +133,7 @@ class HardwareResourceManager:
 
     _initialized: bool = False
     _cached_profile: Optional[Dict[str, Any]] = None
+    _init_lock: threading.Lock = threading.Lock()
 
     @classmethod
     def detect_cpu_topology(cls) -> Dict[str, int]:
@@ -96,7 +167,9 @@ class HardwareResourceManager:
                     physical = max(1, len(cores_set))
             except Exception:
                 pass
-        elif sys.platform == "darwin":
+        p_cores = 0
+        e_cores = 0
+        if sys.platform == "darwin":
             try:
                 res_phys = subprocess.run(
                     ["sysctl", "-n", "hw.physicalcpu"],
@@ -114,16 +187,69 @@ class HardwareResourceManager:
                 )
                 if res_log.returncode == 0 and res_log.stdout.strip().isdigit():
                     logical = max(1, int(res_log.stdout.strip()))
+                res_p = subprocess.run(
+                    ["sysctl", "-n", "hw.perflevel0.physicalcpu"],
+                    capture_output=True,
+                    text=True,
+                    timeout=1.5,
+                )
+                if res_p.returncode == 0 and res_p.stdout.strip().isdigit():
+                    p_cores = max(0, int(res_p.stdout.strip()))
+                res_e = subprocess.run(
+                    ["sysctl", "-n", "hw.perflevel1.physicalcpu"],
+                    capture_output=True,
+                    text=True,
+                    timeout=1.5,
+                )
+                if res_e.returncode == 0 and res_e.stdout.strip().isdigit():
+                    e_cores = max(0, int(res_e.stdout.strip()))
             except Exception:
                 pass
 
+        optimal_intra = p_cores if (sys.platform == "darwin" and p_cores > 0) else logical
+        optimal_cv = max(1, min(4, p_cores // 2 if p_cores >= 4 else physical))
         return {
             "logical_cores": logical,
             "physical_cores": physical,
-            "optimal_intra_threads": logical,
-            "optimal_opencv_threads": max(1, min(4, physical)),
-            "optimal_interop_threads": max(1, min(4, physical)),
+            "p_cores": p_cores,
+            "e_cores": e_cores,
+            "optimal_intra_threads": optimal_intra,
+            "optimal_opencv_threads": optimal_cv,
+            "optimal_interop_threads": max(1, min(4, p_cores if p_cores > 0 else physical)),
         }
+
+    @classmethod
+    def set_thread_qos(cls, qos: str = "user_interactive") -> bool:
+        """
+        Sets Apple Silicon Darwin pthread QoS class so critical vision/Metal dispatch runs on
+        Firestorm Performance cores (`user_interactive` / `user_initiated`) while background
+        camera polling and housekeeping execute on Icestorm Efficiency cores (`utility` / `background`).
+        Safe no-op returning False on non-Darwin systems.
+        """
+        if sys.platform != "darwin":
+            return False
+        qos_map = {
+            "user_interactive": 0x21,
+            "user_initiated": 0x19,
+            "default": 0x15,
+            "utility": 0x11,
+            "background": 0x09,
+        }
+        qos_val = qos_map.get(str(qos).strip().lower(), 0x21)
+        try:
+            import ctypes
+            import ctypes.util
+
+            libc_path = ctypes.util.find_library("c") or "libSystem.B.dylib"
+            libc = ctypes.CDLL(libc_path)
+            fn = getattr(libc, "pthread_set_qos_class_self_np", None)
+            if fn is None:
+                return False
+            fn.argtypes = [ctypes.c_uint, ctypes.c_int]
+            fn.restype = ctypes.c_int
+            return int(fn(qos_val, 0)) == 0
+        except Exception:
+            return False
 
     @classmethod
     def detect_memory_resources(cls) -> Dict[str, Any]:
@@ -326,65 +452,102 @@ class HardwareResourceManager:
         cls,
         elevate_priority: bool = True,
         bind_affinity: bool = True,
+        force: bool = False,
     ) -> Dict[str, Any]:
         """
         Applies deep process-level thread, SIMD, OpenCV, MKL/OpenMP, and PyTorch optimizations.
         Prevents thread oversubscription between OpenCV and PyTorch/OpenVINO thread pools.
+        Idempotent after initial call (unless `force=True`) so macOS startup does not re-spawn
+        redundant `sysctl`/`vm_stat` subprocesses, while still pinning the calling thread QoS.
         """
-        topo = cls.detect_cpu_topology()
-        mem_info = cls.detect_memory_resources()
-        intra = topo["optimal_intra_threads"]
-        cv_threads = topo["optimal_opencv_threads"]
+        if cls._initialized and cls._cached_profile is not None and not force:
+            if elevate_priority:
+                qos_applied = cls.set_thread_qos("user_interactive")
+                if qos_applied and not cls._cached_profile.get("apple_qos_pcore_pinned", False):
+                    with cls._init_lock:
+                        if cls._cached_profile is not None:
+                            updated = dict(cls._cached_profile)
+                            updated["apple_qos_pcore_pinned"] = True
+                            cls._cached_profile = updated
+            return dict(cls._cached_profile)
 
-        os.environ.setdefault("OMP_NUM_THREADS", str(intra))
-        os.environ.setdefault("MKL_NUM_THREADS", str(intra))
-        os.environ.setdefault("OPENBLAS_NUM_THREADS", str(intra))
-        os.environ.setdefault("NUMEXPR_NUM_THREADS", str(intra))
-        os.environ.setdefault("KMP_BLOCKTIME", "0")
+        with cls._init_lock:
+            if cls._initialized and cls._cached_profile is not None and not force:
+                cached = dict(cls._cached_profile)
+            else:
+                topo = cls.detect_cpu_topology()
+                mem_info = cls.detect_memory_resources()
+                intra = topo["optimal_intra_threads"]
+                cv_threads = topo["optimal_opencv_threads"]
 
-        try:
-            cv2.setUseOptimized(True)
-            # Bound OpenCV threads to physical cores to prevent contention with OpenVINO/PyTorch worker threads
-            cv2.setNumThreads(cv_threads)
-        except Exception:
-            pass
+                for k_env, v_env in (
+                    ("OMP_NUM_THREADS", str(intra)),
+                    ("VECLIB_MAXIMUM_THREADS", str(intra)),
+                    ("MKL_NUM_THREADS", str(intra)),
+                    ("OPENBLAS_NUM_THREADS", str(intra)),
+                    ("NUMEXPR_NUM_THREADS", str(intra)),
+                    ("OMP_WAIT_POLICY", "PASSIVE"),
+                    ("KMP_BLOCKTIME", "0"),
+                ):
+                    if not str(os.environ.get(k_env, "")).strip():
+                        os.environ[k_env] = v_env
 
-        try:
-            torch.set_num_threads(intra)
-        except Exception:
-            pass
+                try:
+                    cv2.setUseOptimized(True)
+                    # Bound OpenCV threads to physical cores to prevent contention with OpenVINO/PyTorch worker threads
+                    cv2.setNumThreads(cv_threads)
+                except Exception:
+                    pass
 
-        try:
-            if hasattr(torch.backends, "mkldnn"):
-                torch.backends.mkldnn.enabled = True
-            if hasattr(torch.backends, "cudnn") and torch.cuda.is_available():
-                torch.backends.cudnn.benchmark = True
-                torch.backends.cudnn.allow_tf32 = True
-            if hasattr(torch.backends, "cuda") and hasattr(torch.backends.cuda, "matmul"):
-                torch.backends.cuda.matmul.allow_tf32 = True
-            if hasattr(torch, "set_float32_matmul_precision"):
-                torch.set_float32_matmul_precision("high")
-        except Exception:
-            pass
+                try:
+                    torch.set_num_threads(intra)
+                except Exception:
+                    pass
 
-        os_status = cls.elevate_process_priority_and_affinity(
-            elevate_priority=elevate_priority,
-            bind_all_cores=bind_affinity,
-        )
+                try:
+                    if hasattr(torch.backends, "mkldnn"):
+                        torch.backends.mkldnn.enabled = True
+                    if hasattr(torch.backends, "cudnn") and torch.cuda.is_available():
+                        torch.backends.cudnn.benchmark = True
+                        torch.backends.cudnn.allow_tf32 = True
+                    if hasattr(torch.backends, "cuda") and hasattr(torch.backends.cuda, "matmul"):
+                        torch.backends.cuda.matmul.allow_tf32 = True
+                    if hasattr(torch, "set_float32_matmul_precision"):
+                        torch.set_float32_matmul_precision("high")
+                except Exception:
+                    pass
 
-        profile = {
-            **topo,
-            **mem_info,
-            **os_status,
-            "torch_threads": int(torch.get_num_threads()),
-            "opencv_threads": int(cv2.getNumThreads()),
-            "opencv_simd_optimized": bool(cv2.useOptimized()),
-            "cuda_available": bool(torch.cuda.is_available()),
-            "mps_available": bool(getattr(torch.backends, "mps", None) and torch.backends.mps.is_available()),
-        }
-        cls._initialized = True
-        cls._cached_profile = profile
-        return profile
+                os_status = cls.elevate_process_priority_and_affinity(
+                    elevate_priority=elevate_priority,
+                    bind_all_cores=bind_affinity,
+                )
+                qos_applied = cls.set_thread_qos("user_interactive") if elevate_priority else False
+
+                profile = {
+                    **topo,
+                    **mem_info,
+                    **os_status,
+                    "apple_qos_pcore_pinned": bool(qos_applied),
+                    "torch_threads": int(torch.get_num_threads()),
+                    "opencv_threads": int(cv2.getNumThreads()),
+                    "opencv_simd_optimized": bool(cv2.useOptimized()),
+                    "cuda_available": bool(torch.cuda.is_available()),
+                    "mps_available": bool(getattr(torch.backends, "mps", None) and torch.backends.mps.is_available()),
+                }
+                cls._initialized = True
+                cls._cached_profile = profile
+                return dict(profile)
+
+        if elevate_priority:
+            qos_applied = cls.set_thread_qos("user_interactive")
+            if qos_applied and not cached.get("apple_qos_pcore_pinned", False):
+                cached["apple_qos_pcore_pinned"] = True
+                with cls._init_lock:
+                    if cls._cached_profile is not None:
+                        updated = dict(cls._cached_profile)
+                        updated["apple_qos_pcore_pinned"] = True
+                        cls._cached_profile = updated
+        return cached
 
     @classmethod
     def resolve_device_and_backend(
@@ -441,16 +604,22 @@ class HardwareResourceManager:
             "use_openvino": use_ov,
             "ov_device": ov_device,
             "ov_available_devices": ov_devices,
-            "use_fp16": (torch_device.startswith("cuda")),
+            "use_fp16": (torch_device.startswith("cuda") or torch_device == "mps"),
             "use_channels_last": True,
         }
 
     @staticmethod
     def release_unused_memory(force_gc: bool = False) -> None:
-        """Frees unused accelerator cache and optionally runs garbage collection."""
+        """Frees unused accelerator cache (CUDA / Apple Metal MPS) and optionally runs GC."""
         if torch.cuda.is_available():
             try:
                 torch.cuda.empty_cache()
+            except Exception:
+                pass
+        elif getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
+            try:
+                if hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
+                    torch.mps.empty_cache()
             except Exception:
                 pass
         if force_gc:
@@ -780,7 +949,7 @@ class EnvironmentNormalizer:
         small = cv2.resize(bgr, (128, 128), interpolation=cv2.INTER_AREA)
         work = small
         if is_low_light:
-            den = cv2.fastNlMeansDenoisingColored(work, None, 8, 8, 5, 15)
+            den = cv2.bilateralFilter(work, d=5, sigmaColor=24, sigmaSpace=24)
             gain = min(3.8, 110.0 / max(float(np.mean(den)), 8.0))
             work = np.clip(den.astype(np.float32) * gain, 0, 255).astype(np.uint8)
 
@@ -845,7 +1014,7 @@ class EnvironmentNormalizer:
 
         if info["is_low_light"] and not info["is_backlight"] and not info["is_blurry"] and not info["is_color_cast"]:
             bgr_work = img3 if is_bgr else cv2.cvtColor(img3, cv2.COLOR_RGB2BGR)
-            den = cv2.fastNlMeansDenoisingColored(bgr_work, None, 8, 8, 5, 15)
+            den = cv2.bilateralFilter(bgr_work, d=5, sigmaColor=24, sigmaSpace=24)
             gain = min(3.2, 88.0 / max(float(np.mean(den)), 8.0))
             lifted_bgr = np.clip(den.astype(np.float32) * gain, 0, 255).astype(np.uint8)
             out = lifted_bgr if is_bgr else cv2.cvtColor(lifted_bgr, cv2.COLOR_BGR2RGB)
@@ -1412,6 +1581,9 @@ class ThreadedCameraStream:
         self.allow_demo_fallback = allow_demo_fallback
         self._cap_lock = threading.Lock()
         self._lock = threading.Lock()
+        self._failover_lock = threading.Lock()
+        self._failover_in_progress: bool = False
+        self._failover_thread: Optional[threading.Thread] = None
 
         if isinstance(camera_source, str) and camera_source.strip().lower() == "demo":
             self.cap: Any = SyntheticMultiTargetStream()
@@ -1499,14 +1671,73 @@ class ThreadedCameraStream:
                     pass
             return cap
 
+    def _run_failover_scan(self) -> None:
+        """Runs camera port rediscovery asynchronously on a Darwin `utility` (0x11) E-core thread."""
+        try:
+            HardwareResourceManager.set_thread_qos("utility")
+            if not self._running:
+                return
+            new_info = CameraPortScanner.find_best_camera_port("auto", max_index=self.max_scan_index)
+            if self._running and new_info.can_read:
+                new_cap = self._open_from_info(new_info)
+                if new_cap is None or not new_cap.isOpened():
+                    if new_cap is not None:
+                        try:
+                            new_cap.release()
+                        except Exception:
+                            pass
+                    return
+                old_cap = None
+                with self._cap_lock:
+                    if not self._running:
+                        old_cap = new_cap
+                    else:
+                        old_cap = self.cap
+                        self.port_info = new_info
+                        self.cap = new_cap
+                if old_cap is not None:
+                    try:
+                        old_cap.release()
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        finally:
+            with self._failover_lock:
+                self._failover_in_progress = False
+
+    def _trigger_async_failover(self) -> bool:
+        """Spawns at most one background `utility` E-core camera failover scan without blocking `_reader_loop`."""
+        with self._failover_lock:
+            if self._failover_in_progress or not self._running:
+                return False
+            self._failover_in_progress = True
+            t = threading.Thread(
+                target=self._run_failover_scan,
+                name="camera-failover-utility",
+                daemon=True,
+            )
+            self._failover_thread = t
+        try:
+            t.start()
+        except Exception:
+            with self._failover_lock:
+                self._failover_in_progress = False
+            return False
+        return True
+
     def _reader_loop(self) -> None:
+        HardwareResourceManager.set_thread_qos("utility")
         consecutive_failures = 0
         while self._running:
             with self._cap_lock:
                 if self.cap is None or not self.cap.isOpened():
                     ret, frm = False, None
                 else:
-                    ret, frm = self.cap.read()
+                    try:
+                        ret, frm = self.cap.read()
+                    except Exception:
+                        ret, frm = False, None
 
             if ret and frm is not None and frm.size > 0:
                 with self._lock:
@@ -1517,17 +1748,7 @@ class ThreadedCameraStream:
             else:
                 consecutive_failures += 1
                 if consecutive_failures >= 25:
-                    new_info = CameraPortScanner.find_best_camera_port("auto", max_index=self.max_scan_index)
-                    if new_info.can_read:
-                        with self._cap_lock:
-                            old_cap = self.cap
-                            self.port_info = new_info
-                            self.cap = self._open_from_info(new_info)
-                            if old_cap is not None:
-                                try:
-                                    old_cap.release()
-                                except Exception:
-                                    pass
+                    self._trigger_async_failover()
                     consecutive_failures = 0
                 time.sleep(0.01)
 
@@ -1537,16 +1758,25 @@ class ThreadedCameraStream:
 
     def read(self) -> Tuple[bool, Optional[np.ndarray]]:
         if self._running and self._thread is not None:
+            frame_ref: Optional[np.ndarray] = None
+            ret_val: bool = False
             for _ in range(15):
                 with self._lock:
                     if self._frame_seq != self._last_read_seq and self._latest_frame is not None:
                         self._last_read_seq = self._frame_seq
-                        return self._latest_ret, self._latest_frame.copy()
+                        ret_val = self._latest_ret
+                        frame_ref = self._latest_frame
+                        break
                 time.sleep(0.002)
+            if frame_ref is not None:
+                return ret_val, frame_ref.copy()
             with self._lock:
                 if self._latest_frame is not None:
-                    return self._latest_ret, self._latest_frame.copy()
-                return False, None
+                    ret_val = self._latest_ret
+                    frame_ref = self._latest_frame
+            if frame_ref is not None:
+                return ret_val, frame_ref.copy()
+            return False, None
 
         with self._cap_lock:
             if self.cap is None or not self.cap.isOpened():

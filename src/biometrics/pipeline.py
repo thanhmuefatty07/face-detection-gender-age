@@ -12,17 +12,20 @@ End-to-end inference integrating:
 from __future__ import annotations
 from pathlib import Path
 from typing import List, Optional, Dict, Any, Tuple
+
+# Bootstrap native thread env vars via .runtime BEFORE importing cv2/numpy/torch
+from .runtime import HardwareResourceManager, EnvironmentNormalizer
+
 import cv2
 import numpy as np
 
-from .core.types import BoundingBox, FaceLandmarks, FaceDetection, FaceAuditResult, BiometricPrediction
+from .core.types import FaceLandmarks, FaceDetection, FaceAuditResult, BiometricPrediction
 from .core.geometry import UmeyamaAligner
 from .detection.base import FaceDetectorBase
 from .detection.yunet_detector import YuNetFaceDetector
 from .detection.scrfd_detector import SCRFDFaceDetector
 from .estimation.ldl_engine import ContinuousLDLEngine, compute_gaussian_ldl
 from .estimation.dimorphism import calculate_sexual_dimorphism_weight, get_cohort_for_age
-from .runtime import HardwareResourceManager, EnvironmentNormalizer
 from .core.quality import ExtremeQualityAuditor, compute_64bit_dct_phash
 
 
@@ -50,6 +53,8 @@ class BiometricPipeline:
         hw_cfg = HardwareResourceManager.resolve_device_and_backend(requested_device=device, use_openvino=False)
         self.torch_device = hw_cfg["torch_device"]
         self.device = self.torch_device
+        dev_str = str(self.torch_device or "cpu").strip().lower()
+        self.use_fp16 = bool(hw_cfg.get("use_fp16", False)) and (dev_str.startswith("cuda") or dev_str.startswith("mps"))
         self.enable_env_normalization = bool(enable_env_normalization)
         default_bs = int(hw_profile.get("optimal_batch_size", 16))
         self.max_batch_size = max(1, int(max_batch_size if max_batch_size is not None else default_bs))
@@ -75,27 +80,126 @@ class BiometricPipeline:
         self.auditor = ExtremeQualityAuditor()
         self.env_normalizer = EnvironmentNormalizer()
         self.ldl_engine = ContinuousLDLEngine(num_bins=101)
+        self._loaded_checkpoint_path: Optional[Path] = None
         if estimator_model is None and checkpoint_path is not None:
             import torch
-            from .estimation.backbone import BiometricMultiTaskModel
+            from .estimation.checkpoint import build_model_from_checkpoint
 
             ckpt_file = Path(checkpoint_path)
             if ckpt_file.exists():
-                ckpt = torch.load(ckpt_file, map_location=self.torch_device, weights_only=False)
-                state_dict = ckpt.get("model_state_dict", ckpt) if isinstance(ckpt, dict) else ckpt
-                estimator_model = BiometricMultiTaskModel(backbone_name="convnextv2_tiny", pretrained=False)
-                try:
-                    estimator_model.load_state_dict(state_dict, strict=True)
-                except RuntimeError:
-                    estimator_model.load_state_dict(state_dict, strict=False)
+                estimator_model, _ = build_model_from_checkpoint(
+                    ckpt_file, map_location=self.torch_device, verify_sha256=True, strict=True
+                )
                 estimator_model.to(self.torch_device)
                 try:
                     estimator_model.to(memory_format=torch.channels_last)
                 except Exception:
                     pass
                 estimator_model.eval()
+                self._loaded_checkpoint_path = ckpt_file
         self.estimator_model = estimator_model
+        self._has_photometric_stem: bool = bool(getattr(self.estimator_model, "use_photometric_stem", False))
+        self._is_legacy_v0_checkpoint: bool = bool(
+            self._loaded_checkpoint_path is not None
+            and not bool(getattr(self.estimator_model, "use_chronos_v1", False))
+            and str(getattr(self.estimator_model, "arch_variant", "legacy_v0")).strip().lower() == "legacy_v0"
+        )
         self.enable_flip_tta = enable_flip_tta
+
+    def _allow_legacy_imagenet_turbulence_fallback(self) -> bool:
+        """
+        Only legacy v0 checkpoints (pre-CHRONOS convnextv2_tiny_biometrics.pt) use the
+        ImageNet-scaled turbulent dual-view fallback. CHRONOS V1 / V1-Base and any non-legacy
+        PhotometricRetinexStem model strictly stays in [-1, 1].
+        """
+        if self.estimator_model is None:
+            return False
+        if bool(getattr(self.estimator_model, "use_chronos_v1", False)):
+            return False
+        arch_v = str(getattr(self.estimator_model, "arch_variant", "legacy_v0")).strip().lower()
+        if arch_v != "legacy_v0":
+            return False
+        return bool(self._is_legacy_v0_checkpoint)
+
+    @staticmethod
+    def _compute_focused_interval_probs_np(
+        probs_101: np.ndarray,
+        expected_age: float,
+    ) -> np.ndarray:
+        """Computes Gaussian-focused 23-bracket interval probs matching BiometricMultiTaskModel."""
+        from .estimation.intervals import FINE_AGE_INTERVALS, NUM_FINE_INTERVALS
+
+        probs_1d = np.asarray(probs_101, dtype=np.float64).reshape(-1)
+        K = probs_1d.shape[0]
+        bins = np.arange(K, dtype=np.float64)
+        gauss_focus = np.exp(-0.5 * ((bins - float(expected_age)) / 1.6) ** 2)
+        focused = probs_1d * (0.20 + 0.80 * gauss_focus)
+        out_iv = np.zeros(NUM_FINE_INTERVALS, dtype=np.float32)
+        for idx, (_, low, high) in enumerate(FINE_AGE_INTERVALS):
+            lo_c, hi_c = max(0, int(low)), min(K - 1, int(high))
+            if hi_c >= lo_c:
+                out_iv[idx] = float(np.sum(focused[lo_c : hi_c + 1]))
+        total = float(np.sum(out_iv))
+        if total > 1e-12:
+            out_iv /= total
+        return out_iv
+
+    @staticmethod
+    def _decode_tuple_estimator_output(out: Any) -> Dict[str, Any]:
+        """Normalizes tuple/list model outputs with exact BiometricMultiTaskModel parity."""
+        import torch
+        import torch.nn.functional as F
+        from .estimation.backbone import BiometricMultiTaskModel
+
+        age_logits, gender_logit, log_var = out[0], out[1], out[2]
+        age_ldl_t = F.softmax(age_logits, dim=-1)
+        bins_t = torch.arange(age_ldl_t.shape[-1], device=age_ldl_t.device, dtype=age_ldl_t.dtype)
+        exp_age_t = BiometricMultiTaskModel._focused_expected_age_torch(
+            age_ldl_t, bins_t, is_training=False
+        ).reshape(-1)
+        ldl_np = age_ldl_t.detach().cpu().numpy()
+        exp_np = exp_age_t.detach().cpu().numpy()
+        iv_list = [
+            BiometricPipeline._compute_focused_interval_probs_np(ldl_np[i], float(exp_np[i]))
+            for i in range(ldl_np.shape[0])
+        ]
+        iv_tensor = torch.from_numpy(np.stack(iv_list, axis=0)).to(device=age_ldl_t.device, dtype=age_ldl_t.dtype)
+        return {
+            "age_ldl": age_ldl_t,
+            "expected_age": exp_age_t,
+            "age_interval_probs": iv_tensor,
+            "gender_prob": torch.sigmoid(gender_logit.reshape(-1)),
+            "aleatoric_std": torch.exp(0.5 * torch.clamp(log_var.reshape(-1), -6.0, 4.0)),
+        }
+
+    def _run_estimator_forward(self, tensor: Any, target_dev: Any) -> Dict[str, Any]:
+        import torch
+
+        try:
+            tensor = tensor.contiguous(memory_format=torch.channels_last)
+        except Exception:
+            pass
+        with torch.inference_mode():
+            if getattr(self, "use_fp16", False) and target_dev.type in ("cuda", "mps"):
+                with torch.amp.autocast(device_type=target_dev.type, dtype=torch.float16):
+                    if hasattr(self.estimator_model, "predict_smooth"):
+                        out = self.estimator_model.predict_smooth(tensor, enable_flip_tta=self.enable_flip_tta)
+                    else:
+                        try:
+                            out = self.estimator_model(tensor, return_dict=True)
+                        except (TypeError, RuntimeError):
+                            out = self.estimator_model(tensor)
+            else:
+                if hasattr(self.estimator_model, "predict_smooth"):
+                    out = self.estimator_model.predict_smooth(tensor, enable_flip_tta=self.enable_flip_tta)
+                else:
+                    try:
+                        out = self.estimator_model(tensor, return_dict=True)
+                    except (TypeError, RuntimeError):
+                        out = self.estimator_model(tensor)
+        if isinstance(out, (tuple, list)):
+            return self._decode_tuple_estimator_output(out)
+        return out
 
     def process_frame(
         self,
@@ -170,7 +274,6 @@ class BiometricPipeline:
         """Batched multi-target biometric estimation for N aligned face crops."""
         from .estimation.intervals import get_fine_interval_for_age
         import torch
-        import torch.nn.functional as F
 
         N = len(aligned_crops_bgr)
         if N == 0:
@@ -257,27 +360,7 @@ class BiometricPipeline:
 
             batch_np = np.ascontiguousarray(np.stack(rgb_tensors, axis=0), dtype=np.float32) / 127.5 - 1.0
             tensor = torch.from_numpy(batch_np).to(device=target_dev, dtype=target_dtype)
-
-            with torch.inference_mode():
-                if hasattr(self.estimator_model, "predict_smooth"):
-                    out = self.estimator_model.predict_smooth(tensor, enable_flip_tta=self.enable_flip_tta)
-                else:
-                    try:
-                        out = self.estimator_model(tensor, return_dict=True)
-                    except (TypeError, RuntimeError):
-                        out = self.estimator_model(tensor)
-
-            if isinstance(out, (tuple, list)):
-                age_logits, gender_logit, log_var = out[0], out[1], out[2]
-                age_ldl_t = F.softmax(age_logits, dim=-1)
-                bins_t = torch.arange(age_ldl_t.shape[-1], device=age_ldl_t.device, dtype=age_ldl_t.dtype)
-                exp_age_t = torch.sum(age_ldl_t * bins_t.unsqueeze(0), dim=-1).reshape(-1)
-                out = {
-                    "age_ldl": age_ldl_t,
-                    "expected_age": exp_age_t,
-                    "gender_prob": torch.sigmoid(gender_logit.reshape(-1)),
-                    "aleatoric_std": torch.exp(0.5 * torch.clamp(log_var.reshape(-1), -6.0, 4.0)),
-                }
+            out = self._run_estimator_forward(tensor, target_dev)
 
             ldl_batch = out["age_ldl"].detach().cpu().numpy().astype(np.float32)
             exp_age_batch = out["expected_age"].detach().cpu().numpy().astype(np.float32)
@@ -291,30 +374,16 @@ class BiometricPipeline:
 
             if turbulent_sub_indices:
                 M_t = len(turbulent_sub_indices)
-                mean_im = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 3, 1, 1)
-                std_im = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(1, 3, 1, 1)
+                use_legacy_imnet = self._allow_legacy_imagenet_turbulence_fallback()
                 rz_raw = np.ascontiguousarray(np.stack(restored_turb_tensors + zoom_rgb_tensors, axis=0), dtype=np.float32)
-                rz_np = (rz_raw / 255.0 - mean_im) / std_im
+                if use_legacy_imnet:
+                    mean_im = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 3, 1, 1)
+                    std_im = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(1, 3, 1, 1)
+                    rz_np = (rz_raw / 255.0 - mean_im) / std_im
+                else:
+                    rz_np = rz_raw / 127.5 - 1.0
                 rz_tensor = torch.from_numpy(rz_np).to(device=target_dev, dtype=target_dtype)
-                with torch.inference_mode():
-                    if hasattr(self.estimator_model, "predict_smooth"):
-                        rz_out = self.estimator_model.predict_smooth(rz_tensor, enable_flip_tta=self.enable_flip_tta)
-                    else:
-                        try:
-                            rz_out = self.estimator_model(rz_tensor, return_dict=True)
-                        except (TypeError, RuntimeError):
-                            rz_out = self.estimator_model(rz_tensor)
-                if isinstance(rz_out, (tuple, list)):
-                    rz_age_logits, rz_gender_logit, rz_log_var = rz_out[0], rz_out[1], rz_out[2]
-                    rz_age_ldl_t = F.softmax(rz_age_logits, dim=-1)
-                    rz_bins_t = torch.arange(rz_age_ldl_t.shape[-1], device=rz_age_ldl_t.device, dtype=rz_age_ldl_t.dtype)
-                    rz_exp_age_t = torch.sum(rz_age_ldl_t * rz_bins_t.unsqueeze(0), dim=-1).reshape(-1)
-                    rz_out = {
-                        "age_ldl": rz_age_ldl_t,
-                        "expected_age": rz_exp_age_t,
-                        "gender_prob": torch.sigmoid(rz_gender_logit.reshape(-1)),
-                        "aleatoric_std": torch.exp(0.5 * torch.clamp(rz_log_var.reshape(-1), -6.0, 4.0)),
-                    }
+                rz_out = self._run_estimator_forward(rz_tensor, target_dev)
                 rz_ldl = rz_out["age_ldl"].detach().cpu().numpy().astype(np.float32)
                 rz_exp_age = rz_out["expected_age"].detach().cpu().numpy().astype(np.float32)
                 rz_g_prob = rz_out["gender_prob"].detach().cpu().numpy().astype(np.float32)
@@ -325,7 +394,7 @@ class BiometricPipeline:
                 r_g_prob, z_g_prob = rz_g_prob[:M_t], rz_g_prob[M_t:]
                 z_std = rz_std[M_t:]
 
-                need_std_norm = any(
+                need_std_norm = use_legacy_imnet and any(
                     bool(e.get("is_low_light", False))
                     or (
                         not bool(e.get("is_overexposed", False))
@@ -336,37 +405,16 @@ class BiometricPipeline:
                 if need_std_norm:
                     rz_std_np = rz_raw / 127.5 - 1.0
                     rz_std_tensor = torch.from_numpy(rz_std_np).to(device=target_dev, dtype=target_dtype)
-                    with torch.inference_mode():
-                        if hasattr(self.estimator_model, "predict_smooth"):
-                            rz_s_out = self.estimator_model.predict_smooth(
-                                rz_std_tensor, enable_flip_tta=self.enable_flip_tta
-                            )
-                        else:
-                            try:
-                                rz_s_out = self.estimator_model(rz_std_tensor, return_dict=True)
-                            except (TypeError, RuntimeError):
-                                rz_s_out = self.estimator_model(rz_std_tensor)
-                    if isinstance(rz_s_out, (tuple, list)):
-                        s_age_logits, s_gender_logit, s_log_var = rz_s_out[0], rz_s_out[1], rz_s_out[2]
-                        s_age_ldl_t = F.softmax(s_age_logits, dim=-1)
-                        s_bins_t = torch.arange(
-                            s_age_ldl_t.shape[-1], device=s_age_ldl_t.device, dtype=s_age_ldl_t.dtype
-                        )
-                        s_exp_age_t = torch.sum(s_age_ldl_t * s_bins_t.unsqueeze(0), dim=-1).reshape(-1)
-                        rz_s_out = {
-                            "age_ldl": s_age_ldl_t,
-                            "expected_age": s_exp_age_t,
-                            "gender_prob": torch.sigmoid(s_gender_logit.reshape(-1)),
-                        }
+                    rz_s_out = self._run_estimator_forward(rz_std_tensor, target_dev)
                     s_ldl = rz_s_out["age_ldl"].detach().cpu().numpy().astype(np.float32)
                     s_exp_age = rz_s_out["expected_age"].detach().cpu().numpy().astype(np.float32)
                     s_g_prob = rz_s_out["gender_prob"].detach().cpu().numpy().astype(np.float32)
-                    r_s_ldl, z_s_ldl = s_ldl[:M_t], s_ldl[M_t:]
-                    r_s_exp_age, z_s_exp_age = s_exp_age[:M_t], s_exp_age[M_t:]
+                    z_s_ldl = s_ldl[M_t:]
+                    z_s_exp_age = s_exp_age[M_t:]
                     r_s_g_prob, z_s_g_prob = s_g_prob[:M_t], s_g_prob[M_t:]
                 else:
-                    r_s_ldl, z_s_ldl = r_ldl, z_ldl
-                    r_s_exp_age, z_s_exp_age = r_exp_age, z_exp_age
+                    z_s_ldl = z_ldl
+                    z_s_exp_age = z_exp_age
                     r_s_g_prob, z_s_g_prob = r_g_prob, z_g_prob
 
                 for k, b_idx in enumerate(turbulent_sub_indices):
@@ -400,7 +448,9 @@ class BiometricPipeline:
                     ldl_batch[b_idx] /= max(1e-8, float(np.sum(ldl_batch[b_idx])))
                     std_batch[b_idx] = 0.50 * (z_std[k] + std_batch[b_idx])
                     if iv_probs_batch is not None:
-                        iv_probs_batch[b_idx] = self.ldl_engine.integrate_to_fine_intervals(ldl_batch[b_idx])
+                        iv_probs_batch[b_idx] = self._compute_focused_interval_probs_np(
+                            ldl_batch[b_idx], float(exp_age_batch[b_idx])
+                        )
 
             for i in range(B):
                 ldl_dist = ldl_batch[i]
@@ -410,7 +460,7 @@ class BiometricPipeline:
                 if iv_probs_batch is not None:
                     interval_probs = iv_probs_batch[i]
                 else:
-                    interval_probs = self.ldl_engine.integrate_to_fine_intervals(ldl_dist)
+                    interval_probs = self._compute_focused_interval_probs_np(ldl_dist, raw_exp_age)
 
                 interval_name, interval_idx, low_b, high_b = get_fine_interval_for_age(exp_age)
                 interval_conf = float(interval_probs[interval_idx])

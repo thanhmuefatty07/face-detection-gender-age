@@ -21,28 +21,26 @@ from pathlib import Path
 from unittest.mock import patch
 import cv2
 import numpy as np
-import pytest
 import torch
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from src.biometrics.runtime import (
-    CameraPortInfo,
+from src.biometrics.runtime import (  # noqa: E402
     CameraPortScanner,
     EnvironmentNormalizer,
     HardwareResourceManager,
     SyntheticMultiTargetStream,
     ThreadedCameraStream,
 )
-from src.biometrics.detection.yunet_detector import YuNetFaceDetector
-from src.biometrics.tracking.byte_tracker import ByteTracker, Detection, STrack
-from src.biometrics.tracking.target_locker import TargetLocker
-from src.biometrics.estimation.intervals import FINE_AGE_INTERVALS, get_fine_interval_for_age
-from src.biometrics.inference.async_pipeline import EdgeAsyncPipeline
-from src.biometrics.inference.cloud_client import CloudInferenceClient
-from src.biometrics.pipeline import BiometricPipeline
+from src.biometrics.detection.yunet_detector import YuNetFaceDetector  # noqa: E402
+from src.biometrics.tracking.byte_tracker import ByteTracker, Detection, STrack  # noqa: E402
+from src.biometrics.tracking.target_locker import TargetLocker  # noqa: E402
+from src.biometrics.estimation.intervals import FINE_AGE_INTERVALS, get_fine_interval_for_age  # noqa: E402
+from src.biometrics.inference.async_pipeline import EdgeAsyncPipeline  # noqa: E402
+from src.biometrics.inference.cloud_client import CloudInferenceClient  # noqa: E402
+from src.biometrics.pipeline import BiometricPipeline  # noqa: E402
 
 
 CONVNEXT_PT = ROOT_DIR / "models" / "convnextv2_tiny_biometrics.pt"
@@ -645,7 +643,7 @@ def test_turbulent_first_shot_lock_and_multi_teacher_distillation():
     # Multi-frame turbulent entry test on TargetLocker (4 consecutive turbulent frames -> clean frame on Frame 5)
     locker_turb = TargetLocker()
     for f_i in range(4):
-        res_t = locker_turb.update(track_id=99, age_pred=34.0, aleatoric_std=4.2, gender_logit=-1.8, has_measurement=True)
+        locker_turb.update(track_id=99, age_pred=34.0, aleatoric_std=4.2, gender_logit=-1.8, has_measurement=True)
         assert not locker_turb.is_lock_finalized(99), f"Lock finalized prematurely on turbulent frame {f_i + 1}"
     # Frame 5: sharp measurement arrives (std = 1.9 <= 3.50) -> upgrades lock and seals permanently
     res_clean = locker_turb.update(track_id=99, age_pred=20.0, aleatoric_std=1.9, gender_logit=3.2, has_measurement=True)

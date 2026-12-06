@@ -7,7 +7,7 @@ models/.ov_cache/
 !models/face_detection_yunet_2023mar.onnx
 kernel.errors.txt
 
-# Dataset, Data Mining & Kaggle Notebooks - Keep Local Only (Do Not Publish)
+# Dataset, Data Mining & Kaggle Notebooks - Keep Local Only (Do Not Publish; 0% datasets in git)
 src/mining/
 notebooks/
 configs/
@@ -18,8 +18,22 @@ src/biometrics/estimation/losses.py
 images/
 labels/
 reports/
+reports/kaggle_*
 *.jpg
 *.jpeg
+*.wds
+*.tar
+*.tar.gz
+*.tgz
+*.parquet
+*.npz
+*.npy
+*.pt
+*.pth
+!models/convnextv2_tiny_biometrics.pt
+*.onnx
+!models/face_detection_yunet_2023mar.onnx
+SHA256SUMS.txt
 .agents/
 .hypothesis/
 .pytest_cache/
@@ -50,3 +64,11 @@ wandb/
 # OS
 .DS_Store
 Thumbs.db
+
+# Security & Secrets
+kaggle*.json
+*kaggle*.json
+.kaggle/
+credentials.json
+secrets/
+

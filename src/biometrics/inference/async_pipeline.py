@@ -10,19 +10,33 @@ Integrates:
 """
 
 from __future__ import annotations
+import hashlib
 from pathlib import Path
+import re
 import threading
+import time
 from typing import List, Dict, Any, Optional, Tuple
+
+# Bootstrap native thread env vars via runtime BEFORE importing cv2/numpy/torch
+from src.biometrics.runtime import HardwareResourceManager, EnvironmentNormalizer
+
 import cv2
 import numpy as np
 import torch
 
-from src.biometrics.core.geometry import UmeyamaAligner
+from src.biometrics.core.geometry import (
+    UmeyamaAligner,
+    OneEuroLandmarkFilter,
+    estimate_head_pose_from_landmarks,
+)
 from src.biometrics.estimation.backbone import BiometricMultiTaskModel
+from src.biometrics.estimation.checkpoint import (
+    build_model_from_checkpoint,
+    resolve_default_biometric_checkpoint,
+)
 from src.biometrics.tracking.byte_tracker import ByteTracker, Detection
 from src.biometrics.tracking.target_locker import TargetLocker
 from src.biometrics.detection.yunet_detector import YuNetFaceDetector
-from src.biometrics.runtime import HardwareResourceManager, EnvironmentNormalizer
 
 try:
     import openvino as ov
@@ -49,6 +63,10 @@ class EdgeAsyncPipeline:
         target_size: Optional[int] = None,
         enable_env_normalization: bool = True,
         max_batch_size: Optional[int] = None,
+        lock_on_first_shot: Optional[bool] = None,
+        min_lock_frames: int = 1,
+        interval_hysteresis_margin: float = 0.85,
+        reid_refresh_interval: int = 30,
     ):
         self.hw_profile = HardwareResourceManager.optimize_process_resources()
         req_ov = True if use_openvino is None else bool(use_openvino)
@@ -71,26 +89,35 @@ class EdgeAsyncPipeline:
         self.max_batch_size = max(1, int(max_batch_size if max_batch_size is not None else default_bs))
 
         if target_size is None:
-            self.target_size = 224 if backbone_name == "convnextv2_tiny" else 160
+            self.target_size = (
+                224
+                if backbone_name in ("convnextv2_tiny", "convnextv2_base", "chronos", "chronos_v1_base", "auto")
+                or str(backbone_name).startswith("convnextv2_base")
+                or checkpoint_path is not None
+                else 160
+            )
         else:
             self.target_size = int(target_size)
 
-        # 1. Initialize local PyTorch model
-        self.model = BiometricMultiTaskModel(backbone_name=backbone_name, pretrained=False)
+        # 1. Initialize local PyTorch model (supports sharded CHRONOS V1-Base & legacy .pt checkpoints)
         self._loaded_checkpoint_path: Optional[Path] = None
-        if checkpoint_path is None and backbone_name == "convnextv2_tiny":
-            default_ckpt = Path(__file__).resolve().parent.parent.parent.parent / "models" / "convnextv2_tiny_biometrics.pt"
-            if default_ckpt.exists():
-                checkpoint_path = default_ckpt
+        models_dir = Path(__file__).resolve().parent.parent.parent.parent / "models"
+        if checkpoint_path is None and backbone_name in ("convnextv2_tiny", "convnextv2_base", "chronos", "chronos_v1_base", "auto"):
+            resolved_ckpt, _ = resolve_default_biometric_checkpoint(models_dir, prefer_backbone=backbone_name)
+            if resolved_ckpt is not None:
+                checkpoint_path = resolved_ckpt
+
         if checkpoint_path is not None and Path(checkpoint_path).exists():
             ckpt_p = Path(checkpoint_path)
-            ckpt = torch.load(ckpt_p, map_location=self.torch_device, weights_only=False)
-            state_dict = ckpt.get("model_state_dict", ckpt) if isinstance(ckpt, dict) else ckpt
-            try:
-                self.model.load_state_dict(state_dict, strict=True)
-            except RuntimeError:
-                self.model.load_state_dict(state_dict, strict=False)
+            self.model, _ckpt_meta = build_model_from_checkpoint(
+                ckpt_p, map_location=self.torch_device, verify_sha256=True, strict=True
+            )
+            self.backbone_name = getattr(self.model, "backbone_name", backbone_name)
             self._loaded_checkpoint_path = ckpt_p
+        else:
+            eff_bb = "convnextv2_tiny" if backbone_name == "auto" else backbone_name
+            self.model = BiometricMultiTaskModel(backbone_name=eff_bb, pretrained=False)
+            self.backbone_name = self.model.backbone_name
 
         self.model.to(self.torch_device)
         try:
@@ -98,12 +125,26 @@ class EdgeAsyncPipeline:
         except Exception:
             pass
         self.model.eval()
+        dev_type = self._resolve_torch_device_type()
+        self.use_fp16 = bool(self.hw_config.get("use_fp16", False)) and dev_type in ("cuda", "mps")
+        self._has_photometric_stem: bool = bool(getattr(self.model, "use_photometric_stem", False))
+        self._is_legacy_v0_checkpoint: bool = bool(
+            self._loaded_checkpoint_path is not None
+            and not bool(getattr(self.model, "use_chronos_v1", False))
+            and str(getattr(self.model, "arch_variant", "legacy_v0")).strip().lower() == "legacy_v0"
+        )
+        self._landmark_filters: Dict[int, OneEuroLandmarkFilter] = {}
+        self.reid_refresh_interval: int = int(reid_refresh_interval)
+        self._frame_counter: int = 0
+        self._last_infer_frame_by_track: Dict[int, int] = {}
 
         # 2. OpenVINO runtime acceleration
         self.ov_compiled_model = None
         self.ov_infer_request = None
         self._ov_source_model_id: Optional[int] = None
         self._ov_lock = threading.Lock()
+        self._last_interval_probs: List[Optional[np.ndarray]] = []
+        self._last_interval_probs_core: List[Optional[np.ndarray]] = []
         if self.use_openvino and ov is not None:
             self._init_openvino(target_device=self.ov_target_device)
 
@@ -121,20 +162,119 @@ class EdgeAsyncPipeline:
 
         # 4. Multi-target tracker and Epistemic Locker
         self.tracker = ByteTracker(max_targets=self.max_targets)
-        self.locker = TargetLocker()
+        self.locker = TargetLocker(
+            lock_on_first_shot=lock_on_first_shot,
+            min_lock_frames=min_lock_frames,
+            interval_hysteresis_margin=interval_hysteresis_margin,
+        )
 
         # 5. Pre-warm PyTorch/MPS/CUDA execution kernels when OpenVINO didn't already run a warmup pass
         self.warmup()
 
-    def warmup(self) -> None:
-        """Pre-warms neural inference kernels so the first target acquisition has zero compilation lag."""
-        if self.ov_compiled_model is not None:
+    def _resolve_torch_device_type(self) -> str:
+        """Returns canonical PyTorch device type ('cuda', 'mps', or 'cpu') even for indexed devices like 'cuda:0'."""
+        dev_str = str(getattr(self, "torch_device", "cpu") or "cpu").strip().lower()
+        if dev_str.startswith("cuda"):
+            return "cuda"
+        if dev_str.startswith("mps"):
+            return "mps"
+        return "cpu"
+
+    def warmup(self, include_flip_tta: Optional[bool] = None) -> None:
+        """
+        Pre-warms neural inference kernels so the first target acquisition has zero compilation lag.
+        On Apple Silicon MPS / CUDA, warms BOTH B=1 (`enable_flip_tta=False`) and Flip-TTA B=2
+        (`enable_flip_tta=True`) so Metal/CUDA graphs are pre-compiled before the first face appears,
+        while keeping CPU unit-test warmup fast (B=1 only unless `include_flip_tta=True`).
+        """
+        if self.ov_compiled_model is not None and include_flip_tta is None:
             return
         try:
+            dev_type = self._resolve_torch_device_type()
             dummy_crop = np.zeros((self.target_size, self.target_size, 3), dtype=np.uint8)
             self._infer_single_batch([dummy_crop], enable_flip_tta=False)
+            warm_tta = (
+                bool(self.enable_flip_tta) and dev_type in ("mps", "cuda")
+                if include_flip_tta is None
+                else bool(include_flip_tta)
+            )
+            if warm_tta:
+                self._infer_single_batch([dummy_crop], enable_flip_tta=True)
+            if dev_type == "mps" and hasattr(torch, "mps") and hasattr(torch.mps, "synchronize"):
+                torch.mps.synchronize()
+            elif dev_type == "cuda" and torch.cuda.is_available():
+                torch.cuda.synchronize()
         except Exception:
             pass
+
+    @staticmethod
+    def _compute_checkpoint_cache_fingerprint(
+        ckpt_path: Path,
+        schema_version: str = "ov_v3",
+        age_temperature: float = 1.0,
+        gender_temperature: float = 1.0,
+        arch_variant: str = "",
+        reid_dim: int = 0,
+    ) -> str:
+        """
+        Computes a cryptographic blake2b fingerprint for OpenVINO IR caching so
+        same-size FP16 checkpoints or re-calibrated manifests never silently load stale weights.
+        Streams full-file blake2b for single `.pt` checkpoints (<= 256 MiB) and hashes
+        `manifest.json` + shard sizes for SHA-256-verified sharded directories.
+        """
+        h = hashlib.blake2b(digest_size=16)
+        h.update(
+            f"{schema_version}|arch={arch_variant}|reid={int(reid_dim)}|"
+            f"T={float(age_temperature):.6f},{float(gender_temperature):.6f}|".encode("utf-8")
+        )
+
+        def _hash_file_full(file_p: Path, chunk_bytes: int = 1024 * 1024, max_full_bytes: int = 256 * 1024 * 1024) -> None:
+            st_size = file_p.stat().st_size
+            h.update(f"{file_p.name}:{st_size}:".encode("utf-8"))
+            with open(file_p, "rb") as f:
+                if st_size <= max_full_bytes:
+                    while True:
+                        buf = f.read(chunk_bytes)
+                        if not buf:
+                            break
+                        h.update(buf)
+                    return
+                sample_chunk = 65536
+                offsets = (
+                    0,
+                    max(0, (st_size // 4) - (sample_chunk // 2)),
+                    max(0, (st_size // 2) - (sample_chunk // 2)),
+                    max(0, (3 * st_size // 4) - (sample_chunk // 2)),
+                    max(0, st_size - sample_chunk),
+                )
+                for off in offsets:
+                    f.seek(off)
+                    h.update(f.read(sample_chunk))
+
+        if ckpt_path.is_dir():
+            manifest_p = ckpt_path / "manifest.json"
+            if manifest_p.is_file():
+                h.update(b"dir_manifest:")
+                h.update(manifest_p.read_bytes())
+                for pt_file in sorted(ckpt_path.glob("*.pt")):
+                    h.update(f"|{pt_file.name}:{pt_file.stat().st_size}".encode("utf-8"))
+            else:
+                h.update(b"dir_pt:")
+                for pt_file in sorted(ckpt_path.glob("*.pt")):
+                    _hash_file_full(pt_file)
+        elif ckpt_path.is_file():
+            if ckpt_path.name == "manifest.json":
+                h.update(b"file_manifest:")
+                h.update(ckpt_path.read_bytes())
+                for pt_file in sorted(ckpt_path.parent.glob("*.pt")):
+                    h.update(f"|{pt_file.name}:{pt_file.stat().st_size}".encode("utf-8"))
+            else:
+                h.update(b"file_ckpt:")
+                _hash_file_full(ckpt_path)
+        else:
+            h.update(f"missing:{ckpt_path}".encode("utf-8"))
+
+        return h.hexdigest()
 
     def _init_openvino(self, target_device: str = "CPU"):
         """Initializes and compiles OpenVINO execution engine with persistent IR & blob caching."""
@@ -148,12 +288,25 @@ class EdgeAsyncPipeline:
             cache_dir: Optional[Path] = None
             cached_xml: Optional[Path] = None
             if self._loaded_checkpoint_path is not None:
-                cache_dir = self._loaded_checkpoint_path.parent / ".ov_cache"
+                cache_root = (
+                    self._loaded_checkpoint_path
+                    if self._loaded_checkpoint_path.is_dir()
+                    else self._loaded_checkpoint_path.parent
+                )
+                cache_dir = cache_root / ".ov_cache"
                 try:
                     cache_dir.mkdir(parents=True, exist_ok=True)
                     core.set_property({"CACHE_DIR": str(cache_dir)})
-                    ckpt_sz = self._loaded_checkpoint_path.stat().st_size
-                    cached_xml = cache_dir / f"{self.backbone_name}_{self.target_size}_{ckpt_sz}.xml"
+                    ckpt_fp = self._compute_checkpoint_cache_fingerprint(
+                        self._loaded_checkpoint_path,
+                        schema_version="ov_v3",
+                        age_temperature=float(getattr(self.model, "age_temperature", 1.0)),
+                        gender_temperature=float(getattr(self.model, "gender_temperature", 1.0)),
+                        arch_variant=str(getattr(self.model, "arch_variant", "")),
+                        reid_dim=int(getattr(self.model, "reid_dim", 0)),
+                    )
+                    safe_bb = re.sub(r"[^A-Za-z0-9._-]+", "_", str(self.backbone_name or "model")).strip("_") or "model"
+                    cached_xml = cache_dir / f"{safe_bb}_{self.target_size}_{ckpt_fp}.xml"
                 except Exception:
                     cached_xml = None
 
@@ -189,7 +342,12 @@ class EdgeAsyncPipeline:
 
             compile_props: Dict[str, Any] = {"PERFORMANCE_HINT": "LATENCY"}
             if ov_dev == "CPU":
-                compile_props["INFERENCE_NUM_THREADS"] = self.hw_profile.get("logical_cores", 4)
+                compile_props["INFERENCE_NUM_THREADS"] = int(
+                    self.hw_profile.get(
+                        "optimal_intra_threads",
+                        self.hw_profile.get("logical_cores", 4),
+                    )
+                )
 
             try:
                 compiled = core.compile_model(ov_model, ov_dev, compile_props)
@@ -216,14 +374,20 @@ class EdgeAsyncPipeline:
     @staticmethod
     def _focused_expected_age_np(probs: np.ndarray, bins_vec: np.ndarray) -> np.ndarray:
         """
-        Computes mode-focused expected age from 101-bin distribution, suppressing
-        distant asymmetric tail leakage so first-shot predictions do not drift across
-        adjacent 3-5 year interval boundaries.
+        Computes mode-focused expected age from 101-bin distribution, suppressing distant
+        asymmetric tail leakage under severe turbulence while keeping exact parity with
+        BiometricMultiTaskModel._focused_expected_age_torch.
         """
-        raw_exp = np.sum(probs * bins_vec[None, :], axis=-1, keepdims=True)
-        if probs.shape[-1] < 5:
-            return raw_exp.squeeze(-1)
-        pad_p = np.pad(probs, ((0, 0), (2, 2)), mode="edge")
+        probs_arr = np.asarray(probs, dtype=np.float32)
+        was_1d = probs_arr.ndim == 1
+        if was_1d:
+            probs_arr = probs_arr.reshape(1, -1)
+        bins_f = np.asarray(bins_vec, dtype=np.float32).reshape(1, -1)
+        raw_exp = np.sum(probs_arr * bins_f, axis=-1, keepdims=True)
+        if probs_arr.shape[-1] < 5:
+            out = raw_exp.squeeze(-1)
+            return out[0] if was_1d else out
+        pad_p = np.pad(probs_arr, ((0, 0), (2, 2)), mode="edge")
         smooth_p = (
             0.10 * pad_p[:, :-4]
             + 0.20 * pad_p[:, 1:-3]
@@ -233,10 +397,27 @@ class EdgeAsyncPipeline:
         )
         peak_bins = np.argmax(smooth_p, axis=-1, keepdims=True).astype(np.float32)
         center = 0.55 * peak_bins + 0.45 * raw_exp
-        window = np.exp(-0.5 * ((bins_vec[None, :] - center) / 8.5) ** 2)
-        p_focus = (probs ** 1.25) * (0.10 + 0.90 * window)
+        window = np.exp(-0.5 * ((bins_f - center) / 8.5) ** 2).astype(np.float32)
+        p_focus = (np.clip(probs_arr, 0.0, None) ** 1.25) * (0.10 + 0.90 * window)
         p_focus = p_focus / np.clip(np.sum(p_focus, axis=-1, keepdims=True), 1e-12, None)
-        return np.sum(p_focus * bins_vec[None, :], axis=-1)
+        out = np.sum(p_focus * bins_f, axis=-1)
+        return out[0] if was_1d else out
+
+    def _allow_legacy_imagenet_turbulence_fallback(self) -> bool:
+        """
+        Returns True ONLY for legacy v0 checkpoints (pre-CHRONOS convnextv2_tiny_biometrics.pt)
+        whose frozen weights empirically depend on ImageNet-scaled turbulent dual-view restoration.
+        All CHRONOS V1 / V1-Base models and non-legacy PhotometricRetinexStem models strictly stay
+        in [-1, 1] and NEVER feed ImageNet-normalized inputs into PhotometricRetinexStem.
+        """
+        if self.model is not None:
+            if bool(getattr(self.model, "use_chronos_v1", False)):
+                return False
+            arch_v = str(getattr(self.model, "arch_variant", "legacy_v0")).strip().lower()
+            if arch_v != "legacy_v0":
+                return False
+            return bool(self._is_legacy_v0_checkpoint)
+        return bool(getattr(self, "_is_legacy_v0_checkpoint", False))
 
     def detect_faces(self, frame: np.ndarray) -> List[Dict[str, Any]]:
         """
@@ -264,6 +445,30 @@ class EdgeAsyncPipeline:
             })
         return results
 
+    @staticmethod
+    def _compute_interval_probs_from_ldl_np(
+        probs_101: np.ndarray,
+        expected_ages: np.ndarray,
+    ) -> List[np.ndarray]:
+        from src.biometrics.estimation.intervals import FINE_AGE_INTERVALS, NUM_FINE_INTERVALS
+
+        probs_2d = np.asarray(probs_101, dtype=np.float64)
+        if probs_2d.ndim == 1:
+            probs_2d = probs_2d.reshape(1, -1)
+        B, K = probs_2d.shape
+        exp_1d = np.asarray(expected_ages, dtype=np.float64).reshape(B, 1)
+        bins_row = np.arange(K, dtype=np.float64).reshape(1, K)
+        gauss_focus = np.exp(-0.5 * ((bins_row - exp_1d) / 1.6) ** 2)
+        focused = probs_2d * (0.20 + 0.80 * gauss_focus)
+        out_iv = np.zeros((B, NUM_FINE_INTERVALS), dtype=np.float32)
+        for idx, (_, low, high) in enumerate(FINE_AGE_INTERVALS):
+            lo_c, hi_c = max(0, int(low)), min(K - 1, int(high))
+            if hi_c >= lo_c:
+                out_iv[:, idx] = np.sum(focused[:, lo_c : hi_c + 1], axis=-1).astype(np.float32)
+        row_sums = np.clip(np.sum(out_iv, axis=-1, keepdims=True), 1e-12, None)
+        out_iv = out_iv / row_sums
+        return [out_iv[i] for i in range(B)]
+
     def _infer_single_batch(
         self,
         crops: List[np.ndarray],
@@ -271,11 +476,15 @@ class EdgeAsyncPipeline:
     ) -> Tuple[List[float], List[float], List[float], List[Optional[np.ndarray]]]:
         N = len(crops)
         if N == 0:
+            self._last_interval_probs = []
             return [], [], [], []
 
         age_preds, std_preds, g_logits, reid_embs = self._infer_single_batch_core(
             crops, enable_flip_tta=enable_flip_tta
         )
+        interval_probs_list: List[Optional[np.ndarray]] = list(self._last_interval_probs_core)
+        if len(interval_probs_list) < N:
+            interval_probs_list.extend([None] * (N - len(interval_probs_list)))
 
         # Dual-View Turbulence Fusion: when a crop underwent Wiener deconvolution on a wide
         # (1.25x) degraded alignment, fuse the 1.0x center-zoomed un-deconvolved Retinex view
@@ -329,17 +538,20 @@ class EdgeAsyncPipeline:
 
         if turbulent_indices:
             M = len(turbulent_indices)
+            use_legacy_imnet = self._allow_legacy_imagenet_turbulence_fallback()
             imnet_ages, imnet_stds, imnet_g_logits, imnet_reids = self._infer_single_batch_core(
                 restored_turb_crops + raw_zoom_crops,
                 enable_flip_tta=enable_flip_tta,
-                use_imagenet_norm=True,
+                use_imagenet_norm=use_legacy_imnet,
             )
+            imnet_iv_probs = list(self._last_interval_probs_core)
             r_im_ages, z_im_ages = imnet_ages[:M], imnet_ages[M:]
-            r_im_stds, z_im_stds = imnet_stds[:M], imnet_stds[M:]
+            z_im_stds = imnet_stds[M:]
             r_im_g, z_im_g = imnet_g_logits[:M], imnet_g_logits[M:]
+            r_im_iv, z_im_iv = imnet_iv_probs[:M], imnet_iv_probs[M:]
             z_im_reids = imnet_reids[M:]
 
-            need_std_norm = any(
+            need_std_norm = use_legacy_imnet and any(
                 bool(e.get("is_low_light", False))
                 or (not bool(e.get("is_overexposed", False)) and str(e.get("blur_direction", "horizontal")) in ("vertical", "diagonal"))
                 for e in turbulent_envs
@@ -350,10 +562,10 @@ class EdgeAsyncPipeline:
                     enable_flip_tta=enable_flip_tta,
                     use_imagenet_norm=False,
                 )
-                r_std_ages, z_std_ages = std_ages[:M], std_ages[M:]
+                z_std_ages = std_ages[M:]
                 r_std_g, z_std_g = std_g[:M], std_g[M:]
             else:
-                r_std_ages, z_std_ages = r_im_ages, z_im_ages
+                z_std_ages = z_im_ages
                 r_std_g, z_std_g = r_im_g, z_im_g
 
             for k, orig_idx in enumerate(turbulent_indices):
@@ -382,12 +594,31 @@ class EdgeAsyncPipeline:
                         0.75 * r_im_g[k] + 0.25 * z_im_g[k] if (r_im_g[k] * z_im_g[k] > 0) else r_im_g[k]
                     )
                 std_preds[orig_idx] = float(max(2.05, 0.50 * (z_im_stds[k] + std_preds[orig_idx])))
+                if k < len(r_im_iv) and k < len(z_im_iv) and r_im_iv[k] is not None and z_im_iv[k] is not None:
+                    base_iv = interval_probs_list[orig_idx]
+                    if base_iv is not None:
+                        iv_blend = 0.40 * base_iv + 0.35 * z_im_iv[k] + 0.25 * r_im_iv[k]
+                    else:
+                        iv_blend = 0.60 * z_im_iv[k] + 0.40 * r_im_iv[k]
+                    iv_sum = float(np.sum(iv_blend))
+                    if iv_sum > 1e-12:
+                        interval_probs_list[orig_idx] = (iv_blend / iv_sum).astype(np.float32)
                 if reid_embs[orig_idx] is not None and z_im_reids[k] is not None:
                     r_sum = 0.5 * (reid_embs[orig_idx] + z_im_reids[k])
                     r_norm = float(np.linalg.norm(r_sum))
                     if r_norm > 1e-12:
                         reid_embs[orig_idx] = (r_sum / r_norm).astype(np.float32)
 
+        # Single unified environmental uncertainty multiplier scaling (preventing double inflation in process_frame)
+        for idx, c in enumerate(crops):
+            env_info = getattr(c, "env_info", None)
+            if isinstance(env_info, dict):
+                env_mult = float(env_info.get("uncertainty_multiplier", 1.0))
+                if env_info.get("is_blurry", False):
+                    env_mult = max(env_mult, 1.80)
+                std_preds[idx] = float(std_preds[idx] * env_mult)
+
+        self._last_interval_probs = interval_probs_list
         return age_preds, std_preds, g_logits, reid_embs
 
     def _infer_single_batch_core(
@@ -398,9 +629,19 @@ class EdgeAsyncPipeline:
     ) -> Tuple[List[float], List[float], List[float], List[Optional[np.ndarray]]]:
         N = len(crops)
         if N == 0:
+            self._last_interval_probs_core = []
             return [], [], [], []
 
         use_tta = self.enable_flip_tta if enable_flip_tta is None else bool(enable_flip_tta)
+        if use_imagenet_norm and not self._allow_legacy_imagenet_turbulence_fallback():
+            has_stem = (
+                bool(getattr(self.model, "use_photometric_stem", False))
+                if self.model is not None
+                else bool(getattr(self, "_has_photometric_stem", False))
+            )
+            if has_stem:
+                use_imagenet_norm = False
+
         batch_arr = np.stack(crops, axis=0).transpose(0, 3, 1, 2)
         if use_imagenet_norm:
             mean = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 3, 1, 1)
@@ -432,6 +673,12 @@ class EdgeAsyncPipeline:
                     probs_avg = 0.5 * (probs_cat[:N] + probs_cat[N:])
                     probs_avg = probs_avg / np.clip(np.sum(probs_avg, axis=-1, keepdims=True), 1e-12, None)
                     age_preds = self._focused_expected_age_np(probs_avg, bins_vec).flatten().tolist()
+
+                    # Exact parity with BiometricMultiTaskModel.predict_smooth: compute Gaussian-focused
+                    # 23-bracket interval probs directly from probs_avg and focused expected_age.
+                    self._last_interval_probs_core = self._compute_interval_probs_from_ldl_np(
+                        probs_avg, np.asarray(age_preds, dtype=np.float32)
+                    )
 
                     var_orig = std_cat[:N] ** 2
                     var_flip = std_cat[N:] ** 2
@@ -466,6 +713,9 @@ class EdgeAsyncPipeline:
                     probs = exp_l / np.clip(np.sum(exp_l, axis=-1, keepdims=True), 1e-12, None)
                     bins_vec = np.arange(probs.shape[-1], dtype=np.float32)
                     age_preds = self._focused_expected_age_np(probs, bins_vec).flatten().tolist()
+                    self._last_interval_probs_core = self._compute_interval_probs_from_ldl_np(
+                        probs, np.asarray(age_preds, dtype=np.float32)
+                    )
                     std_preds = np.exp(0.5 * lv_arr).flatten().tolist()
                     g_logits = g_arr.flatten().tolist()
                     reid_norm = reid_arr / np.clip(np.linalg.norm(reid_arr, axis=-1, keepdims=True), 1e-12, None)
@@ -480,11 +730,19 @@ class EdgeAsyncPipeline:
             tensor = tensor.contiguous(memory_format=torch.channels_last)
         except Exception:
             pass
+        dev_type = self._resolve_torch_device_type()
         with torch.inference_mode():
-            if hasattr(self.model, "predict_smooth"):
-                out = self.model.predict_smooth(tensor, enable_flip_tta=use_tta)
+            if getattr(self, "use_fp16", False) and dev_type in ("cuda", "mps"):
+                with torch.amp.autocast(device_type=dev_type, dtype=torch.float16):
+                    if hasattr(self.model, "predict_smooth"):
+                        out = self.model.predict_smooth(tensor, enable_flip_tta=use_tta)
+                    else:
+                        out = self.model(tensor)
             else:
-                out = self.model(tensor)
+                if hasattr(self.model, "predict_smooth"):
+                    out = self.model.predict_smooth(tensor, enable_flip_tta=use_tta)
+                else:
+                    out = self.model(tensor)
 
         if isinstance(out, (tuple, list)):
             age_logits, gender_logit, log_var, reid_t = out[0], out[1], out[2], out[3]
@@ -497,6 +755,13 @@ class EdgeAsyncPipeline:
             g_logits = gender_logit.reshape(-1).cpu().numpy().flatten().tolist()
             reid_arr = reid_t.cpu().numpy()
             reid_embs = [reid_arr[i] for i in range(N)]
+            if len(out) >= 5 and out[4] is not None:
+                iv_arr = out[4].detach().cpu().numpy() if hasattr(out[4], "detach") else np.asarray(out[4])
+                self._last_interval_probs_core = [iv_arr[i].astype(np.float32) for i in range(N)]
+            else:
+                self._last_interval_probs_core = self._compute_interval_probs_from_ldl_np(
+                    age_ldl_t, np.asarray(age_preds, dtype=np.float32)
+                )
             return age_preds, std_preds, g_logits, reid_embs
 
         age_preds = out["expected_age"].cpu().numpy().flatten().tolist()
@@ -505,6 +770,13 @@ class EdgeAsyncPipeline:
         g_logits = out["gender_logit"].cpu().numpy().flatten().tolist()
         reid_arr = out["reid_embedding"].cpu().numpy()
         reid_embs = [reid_arr[i] for i in range(N)]
+        if "age_interval_probs" in out and out["age_interval_probs"] is not None:
+            iv_arr = out["age_interval_probs"].detach().cpu().numpy()
+            self._last_interval_probs_core = [iv_arr[i].astype(np.float32) for i in range(N)]
+        else:
+            self._last_interval_probs_core = self._compute_interval_probs_from_ldl_np(
+                out["age_probs"].detach().cpu().numpy(), np.asarray(age_preds, dtype=np.float32)
+            )
 
         return age_preds, std_preds, g_logits, reid_embs
 
@@ -515,6 +787,7 @@ class EdgeAsyncPipeline:
         """Runs forward inference on face crops via OpenVINO or PyTorch with bounded sub-batching."""
         N = len(crops)
         if N == 0:
+            self._last_interval_probs = []
             return [], [], [], []
 
         if N <= self.max_batch_size:
@@ -524,6 +797,7 @@ class EdgeAsyncPipeline:
         all_stds: List[float] = []
         all_g_logits: List[float] = []
         all_reids: List[Optional[np.ndarray]] = []
+        all_iv_probs: List[Optional[np.ndarray]] = []
         for start in range(0, N, self.max_batch_size):
             chunk = crops[start : start + self.max_batch_size]
             ages, stds, g_logits, reids = self._infer_single_batch(chunk, enable_flip_tta=self.enable_flip_tta)
@@ -531,6 +805,8 @@ class EdgeAsyncPipeline:
             all_stds.extend(stds)
             all_g_logits.extend(g_logits)
             all_reids.extend(reids)
+            all_iv_probs.extend(self._last_interval_probs)
+        self._last_interval_probs = all_iv_probs
         return all_ages, all_stds, all_g_logits, all_reids
 
     @staticmethod
@@ -547,15 +823,38 @@ class EdgeAsyncPipeline:
         area_b = max(0.0, box_b[2] - box_b[0]) * max(0.0, box_b[3] - box_b[1])
         return float(inter / (area_a + area_b - inter + 1e-8))
 
+    @staticmethod
+    def _boxes_nearby(
+        box_a: Tuple[float, float, float, float],
+        box_b: Tuple[float, float, float, float],
+        margin_ratio: float = 0.25,
+    ) -> bool:
+        """Returns True if two bounding boxes overlap or lie within `margin_ratio` of their dimensions."""
+        wa = max(1.0, float(box_a[2]) - float(box_a[0]))
+        ha = max(1.0, float(box_a[3]) - float(box_a[1]))
+        wb = max(1.0, float(box_b[2]) - float(box_b[0]))
+        hb = max(1.0, float(box_b[3]) - float(box_b[1]))
+        ax1 = float(box_a[0]) - margin_ratio * wa
+        ay1 = float(box_a[1]) - margin_ratio * ha
+        ax2 = float(box_a[2]) + margin_ratio * wa
+        ay2 = float(box_a[3]) + margin_ratio * ha
+        bx1 = float(box_b[0]) - margin_ratio * wb
+        by1 = float(box_b[1]) - margin_ratio * hb
+        bx2 = float(box_b[2]) + margin_ratio * wb
+        by2 = float(box_b[3]) + margin_ratio * hb
+        return (ax1 < bx2) and (ax2 > bx1) and (ay1 < by2) and (ay2 > by1)
+
     def _match_locked_tracks_by_iou(
         self,
         det_boxes: List[Tuple[float, float, float, float]],
     ) -> Dict[int, Any]:
         """
         Per-detection matching against already-locked active tracks using both current and
-        Kalman-predicted bounding boxes (IoU >= 0.25, no competing detections or overlapping tracks).
-        Allows newly entering faces to be inferred without re-inferring already-locked faces,
-        and without re-inferring locked faces when another person leaves (`lost_tracks` non-empty).
+        Kalman-predicted bounding boxes (IoU >= 0.25, strictly isolated from any other
+        approaching/overlapping detection, active track, or nearby lost track, and not due
+        for periodic Re-ID refresh).
+        Forces live inference whenever another face is nearby so ByteTrack Re-ID swap defense
+        always operates on fresh embeddings rather than stale copies.
         """
         if not det_boxes or not self.tracker.tracked_tracks:
             return {}
@@ -577,29 +876,80 @@ class EdgeAsyncPipeline:
                     second_iou = max(second_iou, iou)
 
             if best_trk is not None and second_iou < 0.20 and best_trk.track_id not in used_track_ids:
+                last_inf = self._last_infer_frame_by_track.get(best_trk.track_id, 0)
+                if (
+                    self.reid_refresh_interval > 0
+                    and (self._frame_counter - last_inf) >= self.reid_refresh_interval
+                ):
+                    continue
+
                 pred_best = best_trk.peek_predicted_bbox() if hasattr(best_trk, "peek_predicted_bbox") else best_trk.bbox
-                competing_det = any(
+                nearby_det = any(
                     other_idx != d_idx
-                    and max(
-                        self._box_iou(best_trk.bbox, other_box),
-                        self._box_iou(pred_best, other_box),
-                    ) >= 0.20
+                    and (
+                        self._boxes_nearby(d_box, other_box)
+                        or self._boxes_nearby(best_trk.bbox, other_box)
+                        or self._boxes_nearby(pred_best, other_box)
+                    )
                     for other_idx, other_box in enumerate(det_boxes)
                 )
-                if not competing_det:
-                    matched[d_idx] = best_trk
-                    used_track_ids.add(best_trk.track_id)
+                if nearby_det:
+                    continue
+
+                nearby_other_track = False
+                for other_trk in self.tracker.tracked_tracks:
+                    if other_trk.track_id == best_trk.track_id:
+                        continue
+                    other_pred = (
+                        other_trk.peek_predicted_bbox()
+                        if hasattr(other_trk, "peek_predicted_bbox")
+                        else other_trk.bbox
+                    )
+                    if (
+                        self._boxes_nearby(d_box, other_trk.bbox)
+                        or self._boxes_nearby(best_trk.bbox, other_trk.bbox)
+                        or self._boxes_nearby(d_box, other_pred)
+                        or self._boxes_nearby(pred_best, other_pred)
+                    ):
+                        nearby_other_track = True
+                        break
+                if nearby_other_track:
+                    continue
+
+                nearby_lost_track = False
+                for lost_t in self.tracker.lost_tracks:
+                    lost_pred = (
+                        lost_t.peek_predicted_bbox()
+                        if hasattr(lost_t, "peek_predicted_bbox")
+                        else lost_t.bbox
+                    )
+                    if (
+                        self._boxes_nearby(d_box, lost_t.bbox)
+                        or self._boxes_nearby(best_trk.bbox, lost_t.bbox)
+                        or self._boxes_nearby(d_box, lost_pred)
+                        or self._boxes_nearby(pred_best, lost_pred)
+                    ):
+                        nearby_lost_track = True
+                        break
+                if nearby_lost_track:
+                    continue
+
+                matched[d_idx] = best_trk
+                used_track_ids.add(best_trk.track_id)
         return matched
 
     def process_frame(self, frame: np.ndarray) -> List[Dict[str, Any]]:
         """
         Processes a single video frame locally across multiple targets and lighting environments.
         Acquires an immediate 1-shot lock on new targets and skips redundant neural inference
-        on already-locked targets to prevent frame jumping.
+        on strictly isolated locked targets (with periodic Re-ID refresh and proximity-triggered
+        live Re-ID inference to prevent identity swaps).
         """
         if frame is None or frame.size == 0 or frame.ndim != 3:
             return []
+        self._frame_counter += 1
         H, W = frame.shape[:2]
+        frame_ts = time.perf_counter()
         raw_dets = self.detect_faces(frame)
 
         locked_det_map = self._match_locked_tracks_by_iou([d["bbox"] for d in raw_dets])
@@ -619,6 +969,22 @@ class EdgeAsyncPipeline:
                 try:
                     lmks_arr = np.asarray(lmks, dtype=np.float32)
                     if lmks_arr.shape == (5, 2) and np.all(np.isfinite(lmks_arr)):
+                        # Apply per-track One-Euro low-pass filter to remove sub-pixel detector jitter
+                        best_trk_id = None
+                        best_trk_iou = 0.30
+                        d_box = d["bbox"]
+                        for trk in self.tracker.tracked_tracks:
+                            pred_b = trk.peek_predicted_bbox() if hasattr(trk, "peek_predicted_bbox") else trk.bbox
+                            iou_t = max(self._box_iou(trk.bbox, d_box), self._box_iou(pred_b, d_box))
+                            if iou_t >= best_trk_iou:
+                                best_trk_iou = iou_t
+                                best_trk_id = trk.track_id
+                        if best_trk_id is not None:
+                            flt = self._landmark_filters.get(best_trk_id)
+                            if flt is None:
+                                flt = OneEuroLandmarkFilter()
+                                self._landmark_filters[best_trk_id] = flt
+                            lmks_arr = flt.filter(lmks_arr, timestamp=frame_ts)
                         aligned_bgr = self.aligner.align(frame, lmks_arr)
                         crop_rgb = cv2.cvtColor(aligned_bgr, cv2.COLOR_BGR2RGB)
                 except Exception:
@@ -658,8 +1024,8 @@ class EdgeAsyncPipeline:
             if det_i in crop_index_by_det:
                 c_idx = crop_index_by_det[det_i]
                 rf = reid_feats[c_idx] if c_idx < len(reid_feats) else None
-            elif det_i in locked_det_map:
-                rf = locked_det_map[det_i].reid_feat
+            # Never copy stale track.reid_feat onto skipped detections: pass reid_feat=None on
+            # strictly isolated skipped frames so ByteTrack Re-ID swap defense is never blinded.
             tracker_dets.append(Detection(
                 bbox=d["bbox"],
                 score=d["score"],
@@ -670,6 +1036,11 @@ class EdgeAsyncPipeline:
         online_tracks = self.tracker.update(tracker_dets)
         retain_ids = [t.track_id for t in online_tracks] + [t.track_id for t in self.tracker.lost_tracks]
         self.locker.prune_inactive(retain_ids)
+        retain_set = set(retain_ids)
+        for stale_tid in [tid for tid in self._landmark_filters if tid not in retain_set]:
+            self._landmark_filters.pop(stale_tid, None)
+        for stale_tid in [tid for tid in self._last_infer_frame_by_track if tid not in retain_set]:
+            self._last_infer_frame_by_track.pop(stale_tid, None)
         for lost_t in self.tracker.lost_tracks:
             self.locker.coast(lost_t.track_id)
 
@@ -677,11 +1048,14 @@ class EdgeAsyncPipeline:
         output_targets: List[Dict[str, Any]] = []
         for t in online_tracks:
             matched_crop_idx = None
-            if t.last_det_id is not None and t.last_det_id in crop_index_by_det:
-                matched_crop_idx = crop_index_by_det[t.last_det_id]
-                used_crop_indices.add(matched_crop_idx)
+            matched_det_idx: Optional[int] = None
+            if t.last_det_id is not None:
+                matched_det_idx = t.last_det_id
+                if t.last_det_id in crop_index_by_det:
+                    matched_crop_idx = crop_index_by_det[t.last_det_id]
+                    used_crop_indices.add(matched_crop_idx)
             else:
-                # Strict 1-to-1 Spatial IoU fallback for matched detection
+                # Strict 1-to-1 Spatial IoU fallback ONLY when tracker did not link a specific det_id
                 best_iou = 0.2
                 best_idx = None
                 for det_i in valid_det_indices:
@@ -702,25 +1076,44 @@ class EdgeAsyncPipeline:
                         best_idx = det_i
                 if best_idx is not None and best_idx in crop_index_by_det:
                     matched_crop_idx = crop_index_by_det[best_idx]
+                    matched_det_idx = best_idx
                     used_crop_indices.add(matched_crop_idx)
 
+            age_int_probs_list = getattr(self, "_last_interval_probs", None)
+            iv_probs_val: Optional[np.ndarray] = None
             if matched_crop_idx is not None and matched_crop_idx < len(age_preds):
                 age_val = float(age_preds[matched_crop_idx])
-                env_mult = env_unc_multipliers[matched_crop_idx] if matched_crop_idx < len(env_unc_multipliers) else 1.0
-                std_val = float(std_preds[matched_crop_idx]) * env_mult
+                std_val = float(std_preds[matched_crop_idx])
                 g_logit = float(gender_logits[matched_crop_idx])
+                if isinstance(age_int_probs_list, list) and matched_crop_idx < len(age_int_probs_list):
+                    iv_probs_val = age_int_probs_list[matched_crop_idx]
                 has_meas = True
+                self._last_infer_frame_by_track[t.track_id] = self._frame_counter
             else:
                 age_val = 25.0
                 std_val = float(self.locker._initial_stds.get(t.track_id, 1.0))
                 g_logit = 0.0
                 has_meas = False
 
+            yaw_val, pitch_val = 0.0, 0.0
+            det_i_for_pose = (
+                t.last_det_id
+                if (t.last_det_id is not None and 0 <= t.last_det_id < len(raw_dets))
+                else matched_det_idx
+            )
+            if det_i_for_pose is not None and 0 <= det_i_for_pose < len(raw_dets):
+                lmks_pose = raw_dets[det_i_for_pose].get("landmarks")
+                if lmks_pose is not None:
+                    yaw_val, pitch_val = estimate_head_pose_from_landmarks(lmks_pose)
+
             lock_info = self.locker.update(
                 track_id=t.track_id,
                 age_pred=age_val,
                 aleatoric_std=std_val,
                 gender_logit=g_logit,
+                yaw=yaw_val,
+                pitch=pitch_val,
+                age_interval_probs=iv_probs_val,
                 has_measurement=has_meas,
             )
 

@@ -81,9 +81,13 @@ class KalmanBoxTracker:
     def update(self, bbox: Tuple[float, float, float, float]):
         z = np.array(bbox, dtype=np.float32)
         y = z - self.H @ self.x
-        if float(np.max(np.abs(y))) < 3.0:
-            y = y * 0.20
-            self.x[4:] *= 0.20
+        max_innov = float(np.max(np.abs(y)))
+        if max_innov < 4.0:
+            t_norm = float(np.clip((max_innov - 0.5) / 3.5, 0.0, 1.0))
+            smooth_s = t_norm * t_norm * (3.0 - 2.0 * t_norm)
+            damping = 0.15 + 0.85 * smooth_s
+            y = y * damping
+            self.x[4:] *= damping
         S = self.H @ self.P @ self.H.T + self.R
         try:
             K = self.P @ self.H.T @ np.linalg.pinv(S)
@@ -119,7 +123,13 @@ class STrack:
     ):
         STrack._count += 1
         self.track_id: int = STrack._count
-        self.bbox: Tuple[float, float, float, float] = bbox
+        x1, y1, x2, y2 = float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])
+        self._ema_cx: float = 0.5 * (x1 + x2)
+        self._ema_cy: float = 0.5 * (y1 + y2)
+        self._ema_w: float = max(1.0, x2 - x1)
+        self._ema_h: float = max(1.0, y2 - y1)
+        self.smoothed_tlbr: Tuple[float, float, float, float] = (x1, y1, x2, y2)
+        self.bbox: Tuple[float, float, float, float] = self.smoothed_tlbr
         self.score: float = float(score)
         self.reid_feat: Optional[np.ndarray] = None
         if reid_feat is not None:
@@ -131,6 +141,7 @@ class STrack:
         self.state = TrackState.Tracked
         self.is_activated = True
         self.tracklet_len = 0
+        self.hits = 1
         self.time_since_update = 0
         self.last_detection: Optional[Detection] = None
         self.last_det_id: Optional[int] = det_id
@@ -145,17 +156,38 @@ class STrack:
     def predict(self):
         pred_box = self.kalman.predict()
         self.bbox = pred_box
+        self.smoothed_tlbr = pred_box
         self.time_since_update += 1
         self.last_detection = None
         self.last_det_id = None
 
     def update(self, det: Detection):
         self.kalman.update(det.bbox)
-        self.bbox = self.kalman.current_bbox
+        kf_x1, kf_y1, kf_x2, kf_y2 = self.kalman.current_bbox
+        meas_cx = 0.5 * (kf_x1 + kf_x2)
+        meas_cy = 0.5 * (kf_y1 + kf_y2)
+        meas_w = max(1.0, kf_x2 - kf_x1)
+        meas_h = max(1.0, kf_y2 - kf_y1)
+
+        alpha_pos = 0.65
+        alpha_size = 0.45
+        self._ema_cx = alpha_pos * meas_cx + (1.0 - alpha_pos) * self._ema_cx
+        self._ema_cy = alpha_pos * meas_cy + (1.0 - alpha_pos) * self._ema_cy
+        self._ema_w = alpha_size * meas_w + (1.0 - alpha_size) * self._ema_w
+        self._ema_h = alpha_size * meas_h + (1.0 - alpha_size) * self._ema_h
+
+        self.smoothed_tlbr = (
+            float(self._ema_cx - 0.5 * self._ema_w),
+            float(self._ema_cy - 0.5 * self._ema_h),
+            float(self._ema_cx + 0.5 * self._ema_w),
+            float(self._ema_cy + 0.5 * self._ema_h),
+        )
+        self.bbox = self.smoothed_tlbr
         self.score = float(det.score)
         self.state = TrackState.Tracked
         self.is_activated = True
         self.tracklet_len += 1
+        self.hits += 1
         self.time_since_update = 0
         self.last_detection = det
         self.last_det_id = det.det_id
@@ -273,15 +305,17 @@ class ByteTracker:
         self,
         track_thresh: float = 0.5,
         low_thresh: float = 0.2,
-        reid_thresh: float = 0.35,
+        reid_thresh: float = 0.45,
         max_time_lost: int = 30,
         max_targets: int = 5,
+        confirm_frames: int = 1,
     ):
         self.track_thresh = track_thresh
         self.low_thresh = low_thresh
         self.reid_thresh = reid_thresh
         self.max_time_lost = max_time_lost
         self.max_targets = max_targets
+        self.confirm_frames = max(1, int(confirm_frames))
 
         self.tracked_tracks: List[STrack] = []
         self.lost_tracks: List[STrack] = []
@@ -416,7 +450,12 @@ class ByteTracker:
                 for r_i, lt in enumerate(self.lost_tracks):
                     for c_i, ud in enumerate(unmatched_dets_high):
                         if lt.reid_feat is not None and ud.reid_feat is not None:
-                            lost_assign_cost[r_i, c_i] = cost_reid[r_i, c_i]
+                            if cost_iou.size > 0 and cost_iou[r_i, c_i] < 0.95:
+                                lost_assign_cost[r_i, c_i] = (
+                                    0.55 * cost_iou[r_i, c_i] + 0.45 * cost_reid[r_i, c_i]
+                                )
+                            else:
+                                lost_assign_cost[r_i, c_i] = cost_reid[r_i, c_i]
                         elif cost_iou.size > 0:
                             lost_assign_cost[r_i, c_i] = cost_iou[r_i, c_i]
 
@@ -429,7 +468,14 @@ class ByteTracker:
                     is_iou_match = (cost_iou.size > 0 and cost_iou[r, c] <= 0.7)
 
                     if has_reid:
-                        is_reid_match = (cost_reid[r, c] <= self.reid_thresh)
+                        fused_dist = (
+                            0.55 * float(cost_iou[r, c]) + 0.45 * float(cost_reid[r, c])
+                            if cost_iou.size > 0
+                            else float(cost_reid[r, c])
+                        )
+                        is_reid_match = (cost_reid[r, c] <= self.reid_thresh) or (
+                            fused_dist <= 0.55 and cost_reid[r, c] <= 0.55
+                        )
                         is_gated_match = is_reid_match
                     else:
                         is_gated_match = is_iou_match
@@ -487,4 +533,6 @@ class ByteTracker:
                 cleaned_lost.append(t)
         self.lost_tracks = cleaned_lost
 
+        if self.confirm_frames > 1:
+            return [t for t in self.tracked_tracks if t.hits >= self.confirm_frames]
         return list(self.tracked_tracks)

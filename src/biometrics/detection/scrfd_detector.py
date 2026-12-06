@@ -8,12 +8,14 @@ Highest accuracy Pareto frontier on WIDER FACE Hard benchmarks.
 from __future__ import annotations
 from pathlib import Path
 from typing import List, Optional
+
+from ..runtime import EnvironmentNormalizer
+
 import cv2
 import numpy as np
 
 from .base import FaceDetectorBase
 from ..core.types import BoundingBox, FaceLandmarks, FaceDetection
-from ..runtime import EnvironmentNormalizer
 
 
 class SCRFDFaceDetector(FaceDetectorBase):

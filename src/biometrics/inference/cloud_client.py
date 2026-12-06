@@ -14,13 +14,8 @@ import json
 import time
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple, Union, Generator
-import cv2
-import numpy as np
 
-from src.biometrics.core.geometry import UmeyamaAligner
-from src.biometrics.tracking.byte_tracker import ByteTracker, Detection, STrack
-from src.biometrics.tracking.target_locker import TargetLocker
-from src.biometrics.detection.yunet_detector import YuNetFaceDetector
+# Bootstrap native thread env vars via runtime BEFORE importing cv2/numpy/torch
 from src.biometrics.runtime import (
     CameraPortScanner,
     ThreadedCameraStream,
@@ -28,6 +23,14 @@ from src.biometrics.runtime import (
     HardwareResourceManager,
     suppress_opencv_logs,
 )
+
+import cv2
+import numpy as np
+
+from src.biometrics.core.geometry import UmeyamaAligner, estimate_head_pose_from_landmarks
+from src.biometrics.tracking.byte_tracker import ByteTracker, Detection
+from src.biometrics.tracking.target_locker import TargetLocker
+from src.biometrics.detection.yunet_detector import YuNetFaceDetector
 
 
 class CloudInferenceClient:
@@ -46,6 +49,12 @@ class CloudInferenceClient:
         target_size: Optional[int] = None,
         enable_local_fallback: bool = False,
         device: str = "auto",
+        lock_on_first_shot: Optional[bool] = None,
+        min_lock_frames: int = 1,
+        interval_hysteresis_margin: float = 0.85,
+        backbone_name: str = "auto",
+        checkpoint_path: Optional[str | Path] = None,
+        reid_refresh_interval: int = 30,
     ):
         HardwareResourceManager.optimize_process_resources()
         self.server_url = server_url
@@ -56,16 +65,29 @@ class CloudInferenceClient:
             self.target_size = int(target_size)
         self.enable_local_fallback = bool(enable_local_fallback)
         self.device = device
+        self.backbone_name = str(backbone_name)
+        self.checkpoint_path = checkpoint_path
+        self.lock_on_first_shot = lock_on_first_shot
+        self.min_lock_frames = int(max(1, min_lock_frames))
+        self.interval_hysteresis_margin = float(interval_hysteresis_margin)
 
         self.tracker = ByteTracker(
             track_thresh=track_thresh,
             low_thresh=low_thresh,
             max_targets=self.max_targets,
         )
-        self.locker = TargetLocker()
+        self.locker = TargetLocker(
+            min_lock_frames=self.min_lock_frames,
+            lock_on_first_shot=lock_on_first_shot,
+            interval_hysteresis_margin=self.interval_hysteresis_margin,
+        )
         self.aligner = UmeyamaAligner(target_size=self.target_size)
         self.env_normalizer = EnvironmentNormalizer()
         self._local_edge: Optional[Any] = None
+        self._local_pipeline: Optional[Any] = None
+        self.reid_refresh_interval: int = int(reid_refresh_interval)
+        self._frame_counter: int = 0
+        self._last_infer_frame_by_track: Dict[int, int] = {}
 
         # Initialize YuNet Face Detector
         if yunet_model_path is None:
@@ -78,17 +100,25 @@ class CloudInferenceClient:
         self.detector = YuNetFaceDetector(model_path=yunet_model_path, confidence_threshold=0.5)
 
     def _get_local_edge(self) -> Any:
+        if self._local_pipeline is not None and self._local_edge is None:
+            self._local_edge = self._local_pipeline
         if self._local_edge is None:
             from src.biometrics.inference.async_pipeline import EdgeAsyncPipeline
             hw_cfg = HardwareResourceManager.resolve_device_and_backend(self.device)
             self._local_edge = EdgeAsyncPipeline(
-                backbone_name="convnextv2_tiny",
+                backbone_name=self.backbone_name,
                 max_targets=self.max_targets,
                 use_openvino=hw_cfg["use_openvino"],
                 device=self.device,
+                checkpoint_path=self.checkpoint_path,
                 target_size=self.target_size,
                 enable_flip_tta=True,
+                lock_on_first_shot=self.locker.lock_on_first_shot,
+                min_lock_frames=self.locker.min_lock_frames,
+                interval_hysteresis_margin=self.locker.interval_hysteresis_margin,
+                reid_refresh_interval=self.reid_refresh_interval,
             )
+            self._local_pipeline = self._local_edge
         return self._local_edge
 
     @staticmethod
@@ -105,19 +135,43 @@ class CloudInferenceClient:
         area_b = max(0.0, box_b[2] - box_b[0]) * max(0.0, box_b[3] - box_b[1])
         return float(inter / (area_a + area_b - inter + 1e-8))
 
+    @staticmethod
+    def _boxes_nearby(
+        box_a: Tuple[float, float, float, float],
+        box_b: Tuple[float, float, float, float],
+        margin_ratio: float = 0.25,
+    ) -> bool:
+        """Returns True if two bounding boxes overlap or lie within `margin_ratio` of their dimensions."""
+        wa = max(1.0, float(box_a[2]) - float(box_a[0]))
+        ha = max(1.0, float(box_a[3]) - float(box_a[1]))
+        wb = max(1.0, float(box_b[2]) - float(box_b[0]))
+        hb = max(1.0, float(box_b[3]) - float(box_b[1]))
+        ax1 = float(box_a[0]) - margin_ratio * wa
+        ay1 = float(box_a[1]) - margin_ratio * ha
+        ax2 = float(box_a[2]) + margin_ratio * wa
+        ay2 = float(box_a[3]) + margin_ratio * ha
+        bx1 = float(box_b[0]) - margin_ratio * wb
+        by1 = float(box_b[1]) - margin_ratio * hb
+        bx2 = float(box_b[2]) + margin_ratio * wb
+        by2 = float(box_b[3]) + margin_ratio * hb
+        return (ax1 < bx2) and (ax2 > bx1) and (ay1 < by2) and (ay2 > by1)
+
     def _match_detections_to_locked_tracks(
         self,
         local_dets: List[Dict[str, Any]],
         iou_thresh: float = 0.25,
+        frame_offset: int = 0,
     ) -> Dict[int, Any]:
         """
         Matches each detection in `local_dets` against already-locked active tracks using
-        both current and Kalman-predicted bounding boxes. Does not invalidate locked tracks
-        when another person enters or leaves (`lost_tracks` non-empty).
+        both current and Kalman-predicted bounding boxes. Forces live inference whenever
+        another detection, active track, or lost track is nearby, or when periodic Re-ID
+        refresh is due, so ByteTrack Re-ID swap defense always receives fresh embeddings.
         """
         if not local_dets or not self.tracker.tracked_tracks:
             return {}
 
+        effective_frame = self._frame_counter + int(frame_offset)
         det_boxes = [ld.get("bbox", (0.0, 0.0, 0.0, 0.0)) for ld in local_dets]
         matched: Dict[int, Any] = {}
         used_track_ids = set()
@@ -137,31 +191,83 @@ class CloudInferenceClient:
                     second_iou = max(second_iou, iou)
 
             if best_trk is not None and second_iou < 0.20 and best_trk.track_id not in used_track_ids:
+                last_inf = self._last_infer_frame_by_track.get(best_trk.track_id, 0)
+                if (
+                    self.reid_refresh_interval > 0
+                    and (effective_frame - last_inf) >= self.reid_refresh_interval
+                ):
+                    continue
+
                 pred_best = best_trk.peek_predicted_bbox() if hasattr(best_trk, "peek_predicted_bbox") else best_trk.bbox
-                competing_det = any(
+                nearby_det = any(
                     other_idx != d_idx
-                    and max(
-                        self._box_iou(best_trk.bbox, other_box),
-                        self._box_iou(pred_best, other_box),
-                    ) >= 0.20
+                    and (
+                        self._boxes_nearby(d_box, other_box)
+                        or self._boxes_nearby(best_trk.bbox, other_box)
+                        or self._boxes_nearby(pred_best, other_box)
+                    )
                     for other_idx, other_box in enumerate(det_boxes)
                 )
-                if not competing_det:
-                    matched[d_idx] = best_trk
-                    used_track_ids.add(best_trk.track_id)
+                if nearby_det:
+                    continue
+
+                nearby_other_track = False
+                for other_trk in self.tracker.tracked_tracks:
+                    if other_trk.track_id == best_trk.track_id:
+                        continue
+                    other_pred = (
+                        other_trk.peek_predicted_bbox()
+                        if hasattr(other_trk, "peek_predicted_bbox")
+                        else other_trk.bbox
+                    )
+                    if (
+                        self._boxes_nearby(d_box, other_trk.bbox)
+                        or self._boxes_nearby(best_trk.bbox, other_trk.bbox)
+                        or self._boxes_nearby(d_box, other_pred)
+                        or self._boxes_nearby(pred_best, other_pred)
+                    ):
+                        nearby_other_track = True
+                        break
+                if nearby_other_track:
+                    continue
+
+                nearby_lost_track = False
+                for lost_t in self.tracker.lost_tracks:
+                    lost_pred = (
+                        lost_t.peek_predicted_bbox()
+                        if hasattr(lost_t, "peek_predicted_bbox")
+                        else lost_t.bbox
+                    )
+                    if (
+                        self._boxes_nearby(d_box, lost_t.bbox)
+                        or self._boxes_nearby(best_trk.bbox, lost_t.bbox)
+                        or self._boxes_nearby(d_box, lost_pred)
+                        or self._boxes_nearby(pred_best, lost_pred)
+                    ):
+                        nearby_lost_track = True
+                        break
+                if nearby_lost_track:
+                    continue
+
+                matched[d_idx] = best_trk
+                used_track_ids.add(best_trk.track_id)
 
         return matched
 
-    def infer_locally(self, local_dets: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    def infer_locally(
+        self,
+        local_dets: List[Dict[str, Any]],
+        frame_offset: int = 0,
+    ) -> List[Dict[str, Any]]:
         """
         Runs local ConvNeXt-V2 inference on detected face crops when cloud is offline or disabled.
         If some detections already belong to locked active tracks while a new person enters,
-        only infers the newly entering unlocked crop(s) and preserves cached Re-ID for locked tracks.
+        only infers the newly entering unlocked crop(s) and passes reid_embedding=None for isolated skipped tracks.
         """
         if not local_dets:
             return []
         edge = self._get_local_edge()
-        locked_map = self._match_detections_to_locked_tracks(local_dets)
+        locked_map = self._match_detections_to_locked_tracks(local_dets, frame_offset=frame_offset)
         skip_locked = len(locked_map) > 0
 
         crops_rgb: List[np.ndarray] = []
@@ -180,17 +286,51 @@ class CloudInferenceClient:
 
         inferred_by_idx: Dict[int, Dict[str, Any]] = {}
         if crops_rgb:
-            ages, stds, g_logits, reids = edge._infer_crops(crops_rgb)
+            if hasattr(edge, "_infer_crops"):
+                ages, stds, g_logits, reids = edge._infer_crops(crops_rgb)
+                a_interval_probs = getattr(edge, "_last_interval_probs", None)
+            elif hasattr(edge, "model") and hasattr(edge.model, "predict_smooth"):
+                import torch
+
+                batch_arr = np.stack(crops_rgb, axis=0).transpose(0, 3, 1, 2).astype(np.float32) / 127.5 - 1.0
+                batch_tensor = torch.from_numpy(np.ascontiguousarray(batch_arr))
+                pred_out = edge.model.predict_smooth(batch_tensor)
+                if isinstance(pred_out, (tuple, list)) and len(pred_out) >= 4:
+                    g_probs, a_preds, a_stds, a_interval_probs = pred_out[0], pred_out[1], pred_out[2], pred_out[3]
+                    g_np = g_probs.detach().cpu().numpy() if hasattr(g_probs, "detach") else np.asarray(g_probs)
+                    g_clip = np.clip(g_np.reshape(-1), 1e-5, 1.0 - 1e-5)
+                    g_logits = np.log(g_clip / (1.0 - g_clip)).tolist()
+                    ages = (a_preds.detach().cpu().numpy() if hasattr(a_preds, "detach") else np.asarray(a_preds)).reshape(-1).tolist()
+                    stds = (a_stds.detach().cpu().numpy() if hasattr(a_stds, "detach") else np.asarray(a_stds)).reshape(-1).tolist()
+                    iv_np = a_interval_probs.detach().cpu().numpy() if hasattr(a_interval_probs, "detach") else np.asarray(a_interval_probs)
+                    a_interval_probs = [iv_np[k] for k in range(len(ages))]
+                    reids = [None] * len(ages)
+                else:
+                    ages = pred_out["expected_age"].detach().cpu().numpy().reshape(-1).tolist()
+                    stds = pred_out.get("total_std", pred_out["aleatoric_std"]).detach().cpu().numpy().reshape(-1).tolist()
+                    g_logits = pred_out["gender_logit"].detach().cpu().numpy().reshape(-1).tolist()
+                    iv_np = pred_out["age_interval_probs"].detach().cpu().numpy()
+                    a_interval_probs = [iv_np[k] for k in range(len(ages))]
+                    reid_np = pred_out["reid_embedding"].detach().cpu().numpy()
+                    reids = [reid_np[k] for k in range(len(ages))]
+            else:
+                ages, stds, g_logits, reids, a_interval_probs = [], [], [], [], None
+
             for i, det_idx in enumerate(infer_det_indices):
                 if i >= len(ages):
                     break
                 g_logit = float(g_logits[i])
                 g_prob = float(1.0 / (1.0 + np.exp(-np.clip(g_logit, -20.0, 20.0))))
+                iv_prob_i = None
+                if isinstance(a_interval_probs, (list, tuple, np.ndarray)) and i < len(a_interval_probs):
+                    if a_interval_probs[i] is not None:
+                        iv_prob_i = np.asarray(a_interval_probs[i], dtype=np.float32).tolist()
                 inferred_by_idx[det_idx] = {
                     "expected_age": float(ages[i]),
-                    "aleatoric_std": float(stds[i]) * (env_mults[i] if i < len(env_mults) else 1.0),
+                    "aleatoric_std": float(stds[i]),
                     "gender_logit": g_logit,
                     "gender_prob": g_prob,
+                    "age_interval_probs": iv_prob_i,
                     "reid_embedding": reids[i].tolist() if reids[i] is not None else None,
                 }
 
@@ -202,9 +342,10 @@ class CloudInferenceClient:
             if idx in inferred_by_idx:
                 results.append(inferred_by_idx[idx])
             elif idx in locked_map:
-                trk = locked_map[idx]
+                # Never copy stale track.reid_feat onto skipped detections: pass None so
+                # ByteTrack Re-ID swap defense is never blinded by synthetic cosine_dist=0.
                 results.append({
-                    "reid_embedding": trk.reid_feat.tolist() if trk.reid_feat is not None else None,
+                    "reid_embedding": None,
                     "is_cached_lock": True,
                 })
             else:
@@ -218,7 +359,7 @@ class CloudInferenceClient:
         Args:
             frame: (H, W, 3) BGR image
         Returns:
-            List of detection dicts with 'bbox', 'score', and 'crop'
+            List of detection dicts with 'bbox', 'score', 'crop', and optional 'landmarks'
         """
         if frame is None or frame.size == 0 or frame.ndim != 3:
             return []
@@ -235,12 +376,14 @@ class CloudInferenceClient:
             y2 = min(H, int(d.bbox.y + d.bbox.height))
             if x2 > x1 and y2 > y1:
                 crop_aligned = None
+                valid_lmks: Optional[np.ndarray] = None
                 lmks_obj = getattr(d, "landmarks", None)
                 if lmks_obj is not None:
                     try:
                         lmks_pts = lmks_obj.points if hasattr(lmks_obj, "points") else np.asarray(lmks_obj, dtype=np.float32)
                         if lmks_pts.shape == (5, 2) and np.all(np.isfinite(lmks_pts)):
-                            crop_aligned = self.aligner.align(frame, lmks_pts)
+                            valid_lmks = np.asarray(lmks_pts, dtype=np.float32)
+                            crop_aligned = self.aligner.align(frame, valid_lmks)
                     except Exception:
                         crop_aligned = None
                 if crop_aligned is None:
@@ -248,11 +391,14 @@ class CloudInferenceClient:
                     if crop.size > 0:
                         crop_aligned = cv2.resize(crop, (self.target_size, self.target_size))
                 if crop_aligned is not None:
-                    results.append({
+                    det_dict: Dict[str, Any] = {
                         "bbox": (float(x1), float(y1), float(x2), float(y2)),
                         "score": float(d.bbox.confidence),
                         "crop": crop_aligned,
-                    })
+                    }
+                    if valid_lmks is not None:
+                        det_dict["landmarks"] = valid_lmks
+                    results.append(det_dict)
         return results
 
     def encode_crops(self, local_dets: List[Dict[str, Any]]) -> List[str]:
@@ -269,6 +415,7 @@ class CloudInferenceClient:
         self,
         local_dets: List[Dict[str, Any]],
         iou_thresh: float = 0.25,
+        frame_offset: int = 0,
     ) -> bool:
         """
         Returns True if every high-confidence detection in `local_dets` unambiguously matches
@@ -276,7 +423,9 @@ class CloudInferenceClient:
         """
         if not local_dets:
             return True
-        matched = self._match_detections_to_locked_tracks(local_dets, iou_thresh=iou_thresh)
+        matched = self._match_detections_to_locked_tracks(
+            local_dets, iou_thresh=iou_thresh, frame_offset=frame_offset
+        )
         for idx, ld in enumerate(local_dets):
             if float(ld.get("score", 0.9)) < self.tracker.track_thresh:
                 continue
@@ -293,7 +442,7 @@ class CloudInferenceClient:
         Associates cloud/local predictions with local detections and updates tracker & locker.
         Guarantees that the first target lock is immediately measured and subsequent frames stay rock-solid.
         """
-        locked_map = self._match_detections_to_locked_tracks(local_dets)
+        self._frame_counter += 1
         if (
             cloud_results is None
             and self.enable_local_fallback
@@ -312,13 +461,16 @@ class CloudInferenceClient:
                 reid_raw = cloud_results[i].get("reid_embedding")
                 if reid_raw is not None:
                     reid_feat = np.array(reid_raw, dtype=np.float32)
-            elif i in locked_map and locked_map[i].reid_feat is not None:
-                reid_feat = locked_map[i].reid_feat
+            # Never copy stale track.reid_feat onto skipped detections: pass reid_feat=None on
+            # isolated skipped frames so ByteTrack Re-ID swap defense is never blinded.
             tracker_dets.append(Detection(bbox=bbox, score=score, reid_feat=reid_feat, det_id=i))
 
         online_tracks = self.tracker.update(tracker_dets)
         retain_ids = [t.track_id for t in online_tracks] + [t.track_id for t in self.tracker.lost_tracks]
         self.locker.prune_inactive(retain_ids)
+        retain_set = set(retain_ids)
+        for stale_tid in [tid for tid in self._last_infer_frame_by_track if tid not in retain_set]:
+            self._last_infer_frame_by_track.pop(stale_tid, None)
         for lost_t in self.tracker.lost_tracks:
             self.locker.coast(lost_t.track_id)
 
@@ -326,12 +478,15 @@ class CloudInferenceClient:
         output_targets: List[Dict[str, Any]] = []
         for t in online_tracks:
             matched_res = None
+            matched_det_idx: Optional[int] = None
             if cloud_results and len(cloud_results) > 0:
-                if t.last_det_id is not None and t.last_det_id < len(cloud_results):
-                    matched_res = cloud_results[t.last_det_id]
-                    used_det_indices.add(t.last_det_id)
+                if t.last_det_id is not None:
+                    matched_det_idx = t.last_det_id
+                    if t.last_det_id < len(cloud_results):
+                        matched_res = cloud_results[t.last_det_id]
+                        used_det_indices.add(t.last_det_id)
                 else:
-                    # Strict 1-to-1 Spatial IoU fallback
+                    # Strict 1-to-1 Spatial IoU fallback ONLY when tracker did not link a specific det_id
                     best_iou = 0.2
                     best_idx = None
                     for idx, ld in enumerate(local_dets):
@@ -344,13 +499,19 @@ class CloudInferenceClient:
                             best_idx = idx
                     if best_idx is not None and best_idx < len(cloud_results):
                         matched_res = cloud_results[best_idx]
+                        matched_det_idx = best_idx
                         used_det_indices.add(best_idx)
 
+            iv_probs_pred = None
             if matched_res is not None and not matched_res.get("is_cached_lock", False) and "expected_age" in matched_res:
                 age_pred = float(matched_res.get("expected_age", 25.0))
                 std_pred = float(matched_res.get("aleatoric_std", 1.0))
                 g_logit = float(matched_res.get("gender_logit", 0.0))
+                raw_iv = matched_res.get("age_interval_probs")
+                if raw_iv is not None:
+                    iv_probs_pred = np.asarray(raw_iv, dtype=np.float32)
                 has_meas = True
+                self._last_infer_frame_by_track[t.track_id] = self._frame_counter
             else:
                 age_pred = 25.0
                 existing_kf = self.locker.age_filters.get(t.track_id)
@@ -361,11 +522,25 @@ class CloudInferenceClient:
                 g_logit = 0.0
                 has_meas = False
 
+            yaw_val, pitch_val = 0.0, 0.0
+            det_i_for_pose = (
+                t.last_det_id
+                if (t.last_det_id is not None and 0 <= t.last_det_id < len(local_dets))
+                else matched_det_idx
+            )
+            if det_i_for_pose is not None and 0 <= det_i_for_pose < len(local_dets):
+                lmks_pose = local_dets[det_i_for_pose].get("landmarks")
+                if lmks_pose is not None:
+                    yaw_val, pitch_val = estimate_head_pose_from_landmarks(lmks_pose)
+
             lock_info = self.locker.update(
                 track_id=t.track_id,
                 age_pred=age_pred,
                 aleatoric_std=std_pred,
                 gender_logit=g_logit,
+                yaw=yaw_val,
+                pitch=pitch_val,
+                age_interval_probs=iv_probs_pred,
                 has_measurement=has_meas,
             )
 
@@ -594,16 +769,16 @@ class CloudInferenceClient:
 
                 cloud_res = None
                 mode_label = "COASTING"
-                if use_cloud and local_dets and not self._all_detections_match_locked_tracks(local_dets):
+                if use_cloud and local_dets and not self._all_detections_match_locked_tracks(local_dets, frame_offset=1):
                     cloud_res, rtt_lat = self.query_cloud(local_dets, ws_conn=ws_conn)
                     if cloud_res is not None:
                         mode_label = "CLOUD-GPU"
 
-                # Automatic local Edge inference ONLY for newly appearing/unlocked targets
+                # Automatic local Edge inference ONLY for newly appearing/unlocked/approaching/refresh-due targets
                 if cloud_res is None and self.enable_local_fallback and local_dets:
-                    if not self._all_detections_match_locked_tracks(local_dets):
+                    if not self._all_detections_match_locked_tracks(local_dets, frame_offset=1):
                         t_inf = time.perf_counter()
-                        cloud_res = self.infer_locally(local_dets)
+                        cloud_res = self.infer_locally(local_dets, frame_offset=1)
                         rtt_lat = (time.perf_counter() - t_inf) * 1000.0
                         has_local_edge_active = True
                     else:

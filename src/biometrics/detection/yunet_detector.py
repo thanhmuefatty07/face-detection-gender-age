@@ -10,13 +10,15 @@ Integrates cv2.FaceDetectorYN (OpenCV Zoo native C++ ONNX implementation) with:
 
 from __future__ import annotations
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import List, Optional
+
+from ..runtime import EnvironmentNormalizer
+
 import cv2
 import numpy as np
 
 from .base import FaceDetectorBase
 from ..core.types import BoundingBox, FaceLandmarks, FaceDetection
-from ..runtime import EnvironmentNormalizer
 
 
 class YuNetFaceDetector(FaceDetectorBase):

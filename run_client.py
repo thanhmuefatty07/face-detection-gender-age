@@ -29,8 +29,9 @@ try:
 except Exception:
     pass
 
-from src.biometrics.inference.cloud_client import CloudInferenceClient
-from src.biometrics.runtime import CameraPortScanner, HardwareResourceManager
+# Bootstrap thread env vars via src.biometrics.runtime BEFORE importing cv2/numpy/torch/cloud_client
+from src.biometrics.runtime import CameraPortScanner, HardwareResourceManager  # noqa: E402
+from src.biometrics.inference.cloud_client import CloudInferenceClient  # noqa: E402
 
 
 def print_camera_scan_report(max_index: int = 6):
@@ -112,6 +113,37 @@ def main():
         action="store_true",
         help="Run headless without opening OpenCV GUI window",
     )
+    parser.add_argument(
+        "--lock-mode",
+        type=str,
+        choices=["progressive", "first-shot", "first_shot"],
+        default="progressive",
+        help="Target determination mode: 'progressive' multi-frame fusion (default) or 'first-shot'",
+    )
+    parser.add_argument(
+        "--min-lock-frames",
+        type=int,
+        default=5,
+        help="Minimum high-confidence frames before finalizing lock in progressive mode (default: 5)",
+    )
+    parser.add_argument(
+        "--hysteresis-margin",
+        type=float,
+        default=0.85,
+        help="Continuous age-bracket boundary hysteresis margin in years (default: 0.85)",
+    )
+    parser.add_argument(
+        "--backbone",
+        type=str,
+        default="auto",
+        help="Backbone selector: 'auto' (prefers CHRONOS V1-Base sharded if present), 'chronos_v1_base', or 'convnextv2_tiny'",
+    )
+    parser.add_argument(
+        "--checkpoint",
+        type=str,
+        default=None,
+        help="Optional explicit path to sharded checkpoint dir/manifest.json or .pt file",
+    )
     args = parser.parse_args()
 
     hw_profile = HardwareResourceManager.optimize_process_resources()
@@ -170,12 +202,19 @@ def main():
     print("💡 Phím tắt HUD   : [ESC]/[Q] Thoát | [C] Đổi cổng Camera | [R] Khóa lại (Re-lock)")
     print("=" * 72)
 
+    lock_first_shot = args.lock_mode in ("first-shot", "first_shot")
+    eff_min_frames = 1 if lock_first_shot else max(1, int(args.min_lock_frames))
     client = CloudInferenceClient(
         server_url=args.server,
         max_targets=args.max_targets,
         target_size=args.target_size,
         enable_local_fallback=True,
         device=args.device,
+        lock_on_first_shot=lock_first_shot,
+        min_lock_frames=eff_min_frames,
+        interval_hysteresis_margin=float(args.hysteresis_margin),
+        backbone_name=args.backbone,
+        checkpoint_path=args.checkpoint,
     )
 
     try:
