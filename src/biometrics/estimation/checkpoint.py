@@ -85,7 +85,23 @@ def _should_keep_fp32(key: str, tensor: torch.Tensor) -> bool:
     if tensor.ndim <= 1 or tensor.numel() <= 4096:
         return True
     low = key.lower()
-    if any(tok in low for tok in ("photometric_stem", "fine_interval_partition", "age_bins_vec", "hier_interval_scale", "sym_gate", "pos_embed", "gamma", "beta")):
+    if any(
+        tok in low
+        for tok in (
+            "photometric_stem",
+            "high_freq_branch.hf_kernels",
+            "high_freq_branch.luma_weights",
+            "high_freq_branch.hf_gate",
+            "provenance_adapter",
+            "fine_interval_partition",
+            "age_bins_vec",
+            "hier_interval_scale",
+            "sym_gate",
+            "pos_embed",
+            "gamma",
+            "beta",
+        )
+    ):
         return True
     return False
 
@@ -103,6 +119,7 @@ def save_sharded_checkpoint(
     max_shard_bytes: int = DEFAULT_MAX_SHARD_BYTES,
     dtype: Optional[torch.dtype] = torch.float16,
     metadata: Optional[Dict[str, Any]] = None,
+    model_config: Optional[Dict[str, Any]] = None,
 ) -> Path:
     """
     Saves a PyTorch state_dict into deterministic, size-bounded shard files
@@ -171,6 +188,20 @@ def save_sharded_checkpoint(
         })
 
     inferred_cfg = infer_model_config_from_state_dict(state_dict)
+    meta_dict = dict(metadata or {})
+    explicit_cfg: Dict[str, Any] = {}
+    if isinstance(meta_dict.get("model_config"), dict):
+        explicit_cfg.update(meta_dict["model_config"])
+    if isinstance(model_config, dict):
+        explicit_cfg.update(model_config)
+    for k_meta in ("backbone_name", "timm_backbone_name", "arch_variant", "reparameterized"):
+        if k_meta in meta_dict and meta_dict[k_meta] is not None and k_meta not in explicit_cfg:
+            explicit_cfg[k_meta] = meta_dict[k_meta]
+    merged_cfg = dict(inferred_cfg)
+    for k_ex, v_ex in explicit_cfg.items():
+        if v_ex is not None:
+            merged_cfg[k_ex] = v_ex
+
     manifest: Dict[str, Any] = {
         "format_version": "chronos-sharded-v1",
         "storage_dtype": str(dtype).replace("torch.", "") if dtype is not None else "native",
@@ -178,9 +209,9 @@ def save_sharded_checkpoint(
         "total_bytes": int(total_bytes),
         "total_params": int(total_params),
         "num_shards": len(shard_entries),
-        "model_config": inferred_cfg,
+        "model_config": merged_cfg,
         "shards": shard_entries,
-        "metadata": dict(metadata or {}),
+        "metadata": meta_dict,
     }
 
     manifest_path = out_dir / SHARD_MANIFEST_FILENAME
@@ -332,23 +363,48 @@ def infer_model_config_from_state_dict(state_dict: Dict[str, torch.Tensor]) -> D
     mlp_ratio = float(cross_fc1.shape[0]) / float(max(1, cross_dim)) if torch.is_tensor(cross_fc1) and cross_fc1.ndim == 2 else 2.0
 
     # Infer backbone family from Stage 2/3/4 widths
-    if (c2, c3, c4) == (256, 512, 1024):
+    has_high_freq_branch = any(k.startswith("high_freq_branch.") for k in keys)
+    has_provenance_head = any(k.startswith("provenance_adapter.") for k in keys)
+    align_imagenet_norm = "photometric_stem.imagenet_mean" in keys
+    hf_w = state_dict.get("high_freq_branch.proj.0.weight")
+    hf_dim = int(hf_w.shape[0]) if torch.is_tensor(hf_w) and hf_w.ndim == 2 else (128 if has_high_freq_branch else 0)
+
+    has_repvit_keys = any(".token_mixer." in k or ".channel_mixer." in k for k in keys)
+    has_starnet_keys = any(".dwconv.conv." in k and ".f1." in k for k in keys)
+    is_reparameterized = bool(
+        has_repvit_keys and any(".token_mixer.reparam." in k or ".reparam_conv." in k for k in keys)
+    )
+
+    if has_repvit_keys:
+        backbone_name = "repvit_m1_5.dist_450e_in1k"
+    elif has_starnet_keys:
+        backbone_name = "starnet_s4"
+    elif (c2, c3, c4) == (256, 512, 1024):
         backbone_name = "convnextv2_base"
     elif (c2, c3, c4) == (384, 768, 1536):
         backbone_name = "convnextv2_large"
     elif (c2, c3, c4) == (160, 320, 640):
         backbone_name = "convnextv2_nano"
+    elif (c2, c3, c4) == (128, 256, 512):
+        backbone_name = "convnextv2_pico"
     else:
         backbone_name = "convnextv2_tiny"
 
     if has_cross_attn:
-        arch_variant = "chronos_v1_base" if (backbone_name == "convnextv2_base" or num_cross_layers >= 3 or fused_dim >= 768) else "chronos_v1"
+        if has_high_freq_branch or has_provenance_head or align_imagenet_norm:
+            arch_variant = "chronos_v2_base"
+        elif backbone_name == "convnextv2_base" or num_cross_layers >= 3 or fused_dim >= 768:
+            arch_variant = "chronos_v1_base"
+        else:
+            arch_variant = "chronos_v1"
+    elif has_high_freq_branch or has_provenance_head or align_imagenet_norm:
+        arch_variant = "chronos_edge_cnn"
     else:
         arch_variant = "legacy_v0"
 
     use_photometric_stem = any(k.startswith("photometric_stem.") for k in keys)
 
-    return {
+    cfg: Dict[str, Any] = {
         "backbone_name": backbone_name,
         "arch_variant": arch_variant,
         "num_age_bins": num_age_bins,
@@ -360,6 +416,14 @@ def infer_model_config_from_state_dict(state_dict: Dict[str, torch.Tensor]) -> D
         "mlp_ratio": mlp_ratio,
         "use_photometric_stem": use_photometric_stem,
     }
+    if has_high_freq_branch or has_provenance_head or align_imagenet_norm:
+        cfg["use_high_freq_branch"] = has_high_freq_branch
+        cfg["hf_dim"] = hf_dim
+        cfg["use_provenance_head"] = has_provenance_head
+        cfg["align_imagenet_norm"] = align_imagenet_norm
+    if is_reparameterized:
+        cfg["reparameterized"] = True
+    return cfg
 
 
 def resolve_default_biometric_checkpoint(
@@ -381,15 +445,31 @@ def resolve_default_biometric_checkpoint(
             return tiny_pt, {"backbone_name": "convnextv2_tiny", "arch_variant": "legacy_v0", "sharded": False}
         return None, {}
 
-    sharded_manifest = m_dir / "chronos_hybridnet_v1_base" / SHARD_MANIFEST_FILENAME
-    if sharded_manifest.is_file():
-        try:
-            meta = json.loads(sharded_manifest.read_text(encoding="utf-8"))
-            cfg = dict(meta.get("model_config", {}))
-            cfg["sharded"] = True
-            return sharded_manifest.parent, cfg
-        except Exception:
-            pass
+    if req in ("chronos_edge_cnn", "edge_cnn", "chronos_v2_edge"):
+        for cand_edge in ("chronos_edge_cnn_v2", "chronos_edge_cnn"):
+            em = m_dir / cand_edge / SHARD_MANIFEST_FILENAME
+            if em.is_file():
+                try:
+                    meta = json.loads(em.read_text(encoding="utf-8"))
+                    cfg = dict(meta.get("model_config", {}))
+                    cfg["sharded"] = True
+                    return em.parent, cfg
+                except Exception:
+                    pass
+        return None, {}
+
+    for cand_sh in ("chronos_hybridnet_v2_base", "chronos_hybridnet_v1_base"):
+        if req in ("chronos_v1_base", "v1_base") and cand_sh == "chronos_hybridnet_v2_base":
+            continue
+        sharded_manifest = m_dir / cand_sh / SHARD_MANIFEST_FILENAME
+        if sharded_manifest.is_file():
+            try:
+                meta = json.loads(sharded_manifest.read_text(encoding="utf-8"))
+                cfg = dict(meta.get("model_config", {}))
+                cfg["sharded"] = True
+                return sharded_manifest.parent, cfg
+            except Exception:
+                pass
 
     base_pt = m_dir / "chronos_hybridnet_v1_base.pt"
     if base_pt.is_file():
@@ -419,8 +499,11 @@ def build_model_from_checkpoint(
         path, map_location=map_location, verify_sha256=verify_sha256, cast_dtype=torch.float32
     )
     cfg = dict(meta.get("model_config") or infer_model_config_from_state_dict(state_dict))
+    meta_sub = meta.get("metadata") if isinstance(meta, dict) and isinstance(meta.get("metadata"), dict) else {}
+    bb_to_build = str(cfg.get("timm_backbone_name") or cfg.get("backbone_name") or "convnextv2_tiny")
+    is_reparam = bool(cfg.get("reparameterized", False) or meta_sub.get("reparameterized", False))
     model = BiometricMultiTaskModel(
-        backbone_name=str(cfg.get("backbone_name", "convnextv2_tiny")),
+        backbone_name=bb_to_build,
         num_age_bins=int(cfg.get("num_age_bins", 101)),
         reid_dim=int(cfg.get("reid_dim", 64)),
         pretrained=False,
@@ -432,13 +515,31 @@ def build_model_from_checkpoint(
         cross_dim=cfg.get("cross_dim"),
         num_cross_layers=cfg.get("num_cross_layers") or None,
         mlp_ratio=cfg.get("mlp_ratio"),
+        use_high_freq_branch=cfg.get("use_high_freq_branch"),
+        hf_dim=cfg.get("hf_dim"),
+        use_provenance_head=cfg.get("use_provenance_head"),
+        align_imagenet_norm=cfg.get("align_imagenet_norm"),
     )
+    if is_reparam and hasattr(model, "reparameterize"):
+        model.reparameterize()
     try:
         model.load_state_dict(state_dict, strict=strict)
     except RuntimeError:
-        if strict:
-            raise
-        model.load_state_dict(state_dict, strict=False)
+        # Handle RepViT / FastViT reparameterized checkpoints saved without the explicit flag
+        if not is_reparam and hasattr(model, "reparameterize") and any(
+            tok in bb_to_build.lower() for tok in ("repvit", "fastvit", "mobileone")
+        ):
+            try:
+                model.reparameterize()
+                model.load_state_dict(state_dict, strict=strict)
+            except RuntimeError:
+                if strict:
+                    raise
+                model.load_state_dict(state_dict, strict=False)
+        else:
+            if strict:
+                raise
+            model.load_state_dict(state_dict, strict=False)
 
     # Restore optional post-hoc temperature calibration from sharded manifest metadata
     cal_block = None
@@ -497,7 +598,7 @@ def _infer_layer_depth_id(param_name: str, max_backbone_layer: int = 12) -> int:
         if m_layer is not None:
             return min(max_backbone_layer, 1 + int(m_layer.group(1)) // 2)
         return max_backbone_layer // 2
-    if param_name.startswith("fusion."):
+    if param_name.startswith("fusion.") or param_name.startswith("high_freq_branch."):
         return max_backbone_layer + 1
     return max_backbone_layer + 2
 
@@ -538,7 +639,21 @@ def build_llrd_param_groups(
         no_decay = (
             param.ndim <= 1
             or name.endswith(".bias")
-            or any(tok in low for tok in ("norm", "grn", "gamma", "beta", "pos_embed", "sym_gate", "residual_gate", "hier_interval_scale"))
+            or any(
+                tok in low
+                for tok in (
+                    "norm",
+                    "grn",
+                    "gamma",
+                    "beta",
+                    "pos_embed",
+                    "sym_gate",
+                    "residual_gate",
+                    "hf_gate",
+                    "mode_gate",
+                    "hier_interval_scale",
+                )
+            )
         )
         wd = 0.0 if no_decay else float(weight_decay)
         key = (depth, round(lr, 12), wd)

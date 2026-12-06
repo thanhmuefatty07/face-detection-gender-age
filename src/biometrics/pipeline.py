@@ -131,16 +131,14 @@ class BiometricPipeline:
 
         probs_1d = np.asarray(probs_101, dtype=np.float64).reshape(-1)
         K = probs_1d.shape[0]
-        bins = np.arange(K, dtype=np.float64)
-        gauss_focus = np.exp(-0.5 * ((bins - float(expected_age)) / 1.6) ** 2)
-        focused = probs_1d * (0.20 + 0.80 * gauss_focus)
+        _ = expected_age
         out_iv = np.zeros(NUM_FINE_INTERVALS, dtype=np.float32)
         for idx, (_, low, high) in enumerate(FINE_AGE_INTERVALS):
             lo_c, hi_c = max(0, int(low)), min(K - 1, int(high))
             if hi_c >= lo_c:
-                out_iv[idx] = float(np.sum(focused[lo_c : hi_c + 1]))
+                out_iv[idx] = float(np.sum(probs_1d[lo_c : hi_c + 1]))
         total = float(np.sum(out_iv))
-        if total > 1e-12:
+        if total > 1e-6:
             out_iv /= total
         return out_iv
 
@@ -169,7 +167,7 @@ class BiometricPipeline:
             "expected_age": exp_age_t,
             "age_interval_probs": iv_tensor,
             "gender_prob": torch.sigmoid(gender_logit.reshape(-1)),
-            "aleatoric_std": torch.exp(0.5 * torch.clamp(log_var.reshape(-1), -6.0, 4.0)),
+            "aleatoric_std": torch.exp(0.5 * torch.clamp(log_var.float().reshape(-1), -6.0, 5.0)),
         }
 
     def _run_estimator_forward(self, tensor: Any, target_dev: Any) -> Dict[str, Any]:

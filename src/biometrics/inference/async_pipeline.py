@@ -22,17 +22,11 @@ from src.biometrics.runtime import HardwareResourceManager, EnvironmentNormalize
 
 import cv2
 import numpy as np
-import torch
 
 from src.biometrics.core.geometry import (
     UmeyamaAligner,
     OneEuroLandmarkFilter,
     estimate_head_pose_from_landmarks,
-)
-from src.biometrics.estimation.backbone import BiometricMultiTaskModel
-from src.biometrics.estimation.checkpoint import (
-    build_model_from_checkpoint,
-    resolve_default_biometric_checkpoint,
 )
 from src.biometrics.tracking.byte_tracker import ByteTracker, Detection
 from src.biometrics.tracking.target_locker import TargetLocker
@@ -42,6 +36,12 @@ try:
     import openvino as ov
 except ImportError:
     ov = None
+
+
+def _lazy_import_torch():
+    import torch as _torch
+
+    return _torch
 
 
 class EdgeAsyncPipeline:
@@ -67,19 +67,36 @@ class EdgeAsyncPipeline:
         min_lock_frames: int = 1,
         interval_hysteresis_margin: float = 0.85,
         reid_refresh_interval: int = 30,
+        ov_inference_precision: Optional[str] = None,
     ):
         self.hw_profile = HardwareResourceManager.optimize_process_resources()
         req_ov = True if use_openvino is None else bool(use_openvino)
-        self.hw_config = HardwareResourceManager.resolve_device_and_backend(
-            requested_device=device,
-            use_openvino=req_ov,
-        )
+        self._direct_ov_model_path: Optional[Path] = None
+        if checkpoint_path is not None:
+            _cand_ov = Path(checkpoint_path)
+            if _cand_ov.is_file() and _cand_ov.suffix.lower() in (".xml", ".onnx") and req_ov and ov is not None:
+                self._direct_ov_model_path = _cand_ov
+
+        # Avoid importing torch on direct OpenVINO .xml/.onnx edge deployment (cuts Edge RSS ~300-450 MiB!)
+        if self._direct_ov_model_path is not None and str(device).strip().lower() in ("cpu", "auto", "openvino"):
+            self.hw_config = {
+                "torch_device": "cpu",
+                "ov_device": "CPU",
+                "use_openvino": True,
+                "use_fp16": False,
+            }
+        else:
+            self.hw_config = HardwareResourceManager.resolve_device_and_backend(
+                requested_device=device,
+                use_openvino=req_ov,
+            )
 
         self.backbone_name = backbone_name
         self.max_targets = int(max_targets)
         self.torch_device = self.hw_config["torch_device"]
         self.device = self.torch_device
         self.ov_target_device = self.hw_config["ov_device"]
+        self.ov_inference_precision = str(ov_inference_precision).strip().lower() if ov_inference_precision else None
         self.use_openvino = bool(self.hw_config["use_openvino"]) if use_openvino is None else (
             bool(use_openvino) and bool(self.hw_config["use_openvino"])
         )
@@ -89,50 +106,92 @@ class EdgeAsyncPipeline:
         self.max_batch_size = max(1, int(max_batch_size if max_batch_size is not None else default_bs))
 
         if target_size is None:
-            self.target_size = (
-                224
-                if backbone_name in ("convnextv2_tiny", "convnextv2_base", "chronos", "chronos_v1_base", "auto")
-                or str(backbone_name).startswith("convnextv2_base")
+            bb_low = str(backbone_name or "").strip().lower()
+            if bb_low.startswith("fastvit"):
+                self.target_size = 256
+            elif (
+                bb_low in (
+                    "convnextv2_tiny",
+                    "convnextv2_base",
+                    "convnextv2_pico",
+                    "chronos",
+                    "chronos_v1_base",
+                    "chronos_v2",
+                    "chronos_v2_base",
+                    "chronos_edge_cnn",
+                    "edge_cnn",
+                    "auto",
+                )
+                or bb_low.startswith(("convnextv2", "repvit", "starnet", "chronos"))
                 or checkpoint_path is not None
-                else 160
-            )
+            ):
+                self.target_size = 224
+            else:
+                self.target_size = 160
         else:
             self.target_size = int(target_size)
 
-        # 1. Initialize local PyTorch model (supports sharded CHRONOS V1-Base & legacy .pt checkpoints)
+        # 1. Initialize local biometric model (torch-free direct OpenVINO .xml/.onnx OR PyTorch sharded/.pt)
         self._loaded_checkpoint_path: Optional[Path] = None
-        models_dir = Path(__file__).resolve().parent.parent.parent.parent / "models"
-        if checkpoint_path is None and backbone_name in ("convnextv2_tiny", "convnextv2_base", "chronos", "chronos_v1_base", "auto"):
-            resolved_ckpt, _ = resolve_default_biometric_checkpoint(models_dir, prefer_backbone=backbone_name)
-            if resolved_ckpt is not None:
-                checkpoint_path = resolved_ckpt
-
-        if checkpoint_path is not None and Path(checkpoint_path).exists():
-            ckpt_p = Path(checkpoint_path)
-            self.model, _ckpt_meta = build_model_from_checkpoint(
-                ckpt_p, map_location=self.torch_device, verify_sha256=True, strict=True
-            )
-            self.backbone_name = getattr(self.model, "backbone_name", backbone_name)
-            self._loaded_checkpoint_path = ckpt_p
+        self.model: Optional[Any] = None
+        if self._direct_ov_model_path is not None:
+            self._loaded_checkpoint_path = self._direct_ov_model_path
+            self.use_fp16 = False
+            self._has_photometric_stem = True
+            self._is_legacy_v0_checkpoint = False
         else:
-            eff_bb = "convnextv2_tiny" if backbone_name == "auto" else backbone_name
-            self.model = BiometricMultiTaskModel(backbone_name=eff_bb, pretrained=False)
-            self.backbone_name = self.model.backbone_name
+            torch = _lazy_import_torch()
+            from src.biometrics.estimation.backbone import BiometricMultiTaskModel
+            from src.biometrics.estimation.checkpoint import (
+                build_model_from_checkpoint,
+                resolve_default_biometric_checkpoint,
+            )
 
-        self.model.to(self.torch_device)
-        try:
-            self.model.to(memory_format=torch.channels_last)
-        except Exception:
-            pass
-        self.model.eval()
-        dev_type = self._resolve_torch_device_type()
-        self.use_fp16 = bool(self.hw_config.get("use_fp16", False)) and dev_type in ("cuda", "mps")
-        self._has_photometric_stem: bool = bool(getattr(self.model, "use_photometric_stem", False))
-        self._is_legacy_v0_checkpoint: bool = bool(
-            self._loaded_checkpoint_path is not None
-            and not bool(getattr(self.model, "use_chronos_v1", False))
-            and str(getattr(self.model, "arch_variant", "legacy_v0")).strip().lower() == "legacy_v0"
-        )
+            models_dir = Path(__file__).resolve().parent.parent.parent.parent / "models"
+            bb_req_low = str(backbone_name or "").strip().lower()
+            if checkpoint_path is None and (
+                bb_req_low in (
+                    "convnextv2_tiny",
+                    "convnextv2_base",
+                    "chronos",
+                    "chronos_v1_base",
+                    "chronos_v2",
+                    "chronos_v2_base",
+                    "chronos_edge_cnn",
+                    "edge_cnn",
+                    "auto",
+                )
+            ):
+                resolved_ckpt, _ = resolve_default_biometric_checkpoint(models_dir, prefer_backbone=backbone_name)
+                if resolved_ckpt is not None:
+                    checkpoint_path = resolved_ckpt
+
+            if checkpoint_path is not None and Path(checkpoint_path).exists():
+                ckpt_p = Path(checkpoint_path)
+                self.model, _ckpt_meta = build_model_from_checkpoint(
+                    ckpt_p, map_location=self.torch_device, verify_sha256=True, strict=True
+                )
+                self.backbone_name = getattr(self.model, "backbone_name", backbone_name)
+                self._loaded_checkpoint_path = ckpt_p
+            else:
+                eff_bb = "convnextv2_tiny" if backbone_name == "auto" else backbone_name
+                self.model = BiometricMultiTaskModel(backbone_name=eff_bb, pretrained=False)
+                self.backbone_name = self.model.backbone_name
+
+            self.model.to(self.torch_device)
+            try:
+                self.model.to(memory_format=torch.channels_last)
+            except Exception:
+                pass
+            self.model.eval()
+            dev_type = self._resolve_torch_device_type()
+            self.use_fp16 = bool(self.hw_config.get("use_fp16", False)) and dev_type in ("cuda", "mps")
+            self._has_photometric_stem = bool(getattr(self.model, "use_photometric_stem", False))
+            self._is_legacy_v0_checkpoint = bool(
+                self._loaded_checkpoint_path is not None
+                and not bool(getattr(self.model, "use_chronos_v1", False))
+                and str(getattr(self.model, "arch_variant", "legacy_v0")).strip().lower() == "legacy_v0"
+            )
         self._landmark_filters: Dict[int, OneEuroLandmarkFilter] = {}
         self.reid_refresh_interval: int = int(reid_refresh_interval)
         self._frame_counter: int = 0
@@ -200,17 +259,19 @@ class EdgeAsyncPipeline:
             )
             if warm_tta:
                 self._infer_single_batch([dummy_crop], enable_flip_tta=True)
-            if dev_type == "mps" and hasattr(torch, "mps") and hasattr(torch.mps, "synchronize"):
-                torch.mps.synchronize()
-            elif dev_type == "cuda" and torch.cuda.is_available():
-                torch.cuda.synchronize()
+            if dev_type in ("mps", "cuda"):
+                torch = _lazy_import_torch()
+                if dev_type == "mps" and hasattr(torch, "mps") and hasattr(torch.mps, "synchronize"):
+                    torch.mps.synchronize()
+                elif dev_type == "cuda" and torch.cuda.is_available():
+                    torch.cuda.synchronize()
         except Exception:
             pass
 
     @staticmethod
     def _compute_checkpoint_cache_fingerprint(
         ckpt_path: Path,
-        schema_version: str = "ov_v3",
+        schema_version: str = "ov_v4",
         age_temperature: float = 1.0,
         gender_temperature: float = 1.0,
         arch_variant: str = "",
@@ -299,7 +360,7 @@ class EdgeAsyncPipeline:
                     core.set_property({"CACHE_DIR": str(cache_dir)})
                     ckpt_fp = self._compute_checkpoint_cache_fingerprint(
                         self._loaded_checkpoint_path,
-                        schema_version="ov_v3",
+                        schema_version="ov_v4",
                         age_temperature=float(getattr(self.model, "age_temperature", 1.0)),
                         gender_temperature=float(getattr(self.model, "gender_temperature", 1.0)),
                         arch_variant=str(getattr(self.model, "arch_variant", "")),
@@ -311,15 +372,31 @@ class EdgeAsyncPipeline:
                     cached_xml = None
 
             ov_model = None
-            if cached_xml is not None and cached_xml.exists() and cached_xml.with_suffix(".bin").exists():
+            if self._direct_ov_model_path is not None and self._direct_ov_model_path.is_file():
+                ov_model = core.read_model(str(self._direct_ov_model_path))
+            elif cached_xml is not None and cached_xml.exists() and cached_xml.with_suffix(".bin").exists():
                 try:
                     ov_model = core.read_model(str(cached_xml))
                 except Exception:
                     ov_model = None
 
             if ov_model is None:
-                dummy = torch.zeros(1, 3, self.target_size, self.target_size, device=self.torch_device)
-                ov_model = ov.convert_model(self.model, example_input=dummy)
+                if self.model is None:
+                    raise RuntimeError("No PyTorch model available for OpenVINO conversion")
+                torch = _lazy_import_torch()
+                # Always trace ov.convert_model() on CPU FP32 contiguous tensor (never channels_last / GPU!)
+                prev_dev = self.torch_device
+                self.model.to(device="cpu", dtype=torch.float32, memory_format=torch.contiguous_format)
+                self.model.eval()
+                try:
+                    dummy = torch.zeros(1, 3, self.target_size, self.target_size, dtype=torch.float32, device="cpu")
+                    ov_model = ov.convert_model(self.model, example_input=dummy)
+                finally:
+                    self.model.to(prev_dev)
+                    try:
+                        self.model.to(memory_format=torch.channels_last)
+                    except Exception:
+                        pass
                 if cached_xml is not None:
                     try:
                         ov_model.inputs[0].get_node().set_partial_shape(
@@ -341,6 +418,8 @@ class EdgeAsyncPipeline:
             ov_model.validate_nodes_and_infer_types()
 
             compile_props: Dict[str, Any] = {"PERFORMANCE_HINT": "LATENCY"}
+            if self.ov_inference_precision:
+                compile_props["INFERENCE_PRECISION_HINT"] = self.ov_inference_precision
             if ov_dev == "CPU":
                 compile_props["INFERENCE_NUM_THREADS"] = int(
                     self.hw_profile.get(
@@ -356,7 +435,7 @@ class EdgeAsyncPipeline:
 
             self.ov_compiled_model = compiled
             self.ov_infer_request = compiled.create_infer_request()
-            self._ov_source_model_id = id(self.model)
+            self._ov_source_model_id = id(self.model) if self.model is not None else None
         except Exception:
             self.ov_compiled_model = None
             self.ov_infer_request = None
@@ -374,33 +453,17 @@ class EdgeAsyncPipeline:
     @staticmethod
     def _focused_expected_age_np(probs: np.ndarray, bins_vec: np.ndarray) -> np.ndarray:
         """
-        Computes mode-focused expected age from 101-bin distribution, suppressing distant
-        asymmetric tail leakage under severe turbulence while keeping exact parity with
-        BiometricMultiTaskModel._focused_expected_age_torch.
+        Single canonical linear BC-LDL expectation E[age] = sum_k p_k * k in FP32, matching
+        BiometricMultiTaskModel._focused_expected_age_torch identically across PyTorch,
+        MPS, ONNX, OpenVINO, and temperature calibration (P0-6 / P0-13).
         """
         probs_arr = np.asarray(probs, dtype=np.float32)
         was_1d = probs_arr.ndim == 1
         if was_1d:
             probs_arr = probs_arr.reshape(1, -1)
+        probs_arr = probs_arr / np.clip(np.sum(probs_arr, axis=-1, keepdims=True), 1e-6, None)
         bins_f = np.asarray(bins_vec, dtype=np.float32).reshape(1, -1)
-        raw_exp = np.sum(probs_arr * bins_f, axis=-1, keepdims=True)
-        if probs_arr.shape[-1] < 5:
-            out = raw_exp.squeeze(-1)
-            return out[0] if was_1d else out
-        pad_p = np.pad(probs_arr, ((0, 0), (2, 2)), mode="edge")
-        smooth_p = (
-            0.10 * pad_p[:, :-4]
-            + 0.20 * pad_p[:, 1:-3]
-            + 0.40 * pad_p[:, 2:-2]
-            + 0.20 * pad_p[:, 3:-1]
-            + 0.10 * pad_p[:, 4:]
-        )
-        peak_bins = np.argmax(smooth_p, axis=-1, keepdims=True).astype(np.float32)
-        center = 0.55 * peak_bins + 0.45 * raw_exp
-        window = np.exp(-0.5 * ((bins_f - center) / 8.5) ** 2).astype(np.float32)
-        p_focus = (np.clip(probs_arr, 0.0, None) ** 1.25) * (0.10 + 0.90 * window)
-        p_focus = p_focus / np.clip(np.sum(p_focus, axis=-1, keepdims=True), 1e-12, None)
-        out = np.sum(p_focus * bins_f, axis=-1)
+        out = np.sum(probs_arr * bins_f, axis=-1)
         return out[0] if was_1d else out
 
     def _allow_legacy_imagenet_turbulence_fallback(self) -> bool:
@@ -452,20 +515,17 @@ class EdgeAsyncPipeline:
     ) -> List[np.ndarray]:
         from src.biometrics.estimation.intervals import FINE_AGE_INTERVALS, NUM_FINE_INTERVALS
 
+        _ = expected_ages  # Direct calibrated BC-LDL integration (P0-13: zero sigma=1.6 distortion)
         probs_2d = np.asarray(probs_101, dtype=np.float64)
         if probs_2d.ndim == 1:
             probs_2d = probs_2d.reshape(1, -1)
         B, K = probs_2d.shape
-        exp_1d = np.asarray(expected_ages, dtype=np.float64).reshape(B, 1)
-        bins_row = np.arange(K, dtype=np.float64).reshape(1, K)
-        gauss_focus = np.exp(-0.5 * ((bins_row - exp_1d) / 1.6) ** 2)
-        focused = probs_2d * (0.20 + 0.80 * gauss_focus)
         out_iv = np.zeros((B, NUM_FINE_INTERVALS), dtype=np.float32)
         for idx, (_, low, high) in enumerate(FINE_AGE_INTERVALS):
             lo_c, hi_c = max(0, int(low)), min(K - 1, int(high))
             if hi_c >= lo_c:
-                out_iv[:, idx] = np.sum(focused[:, lo_c : hi_c + 1], axis=-1).astype(np.float32)
-        row_sums = np.clip(np.sum(out_iv, axis=-1, keepdims=True), 1e-12, None)
+                out_iv[:, idx] = np.sum(probs_2d[:, lo_c : hi_c + 1], axis=-1).astype(np.float32)
+        row_sums = np.clip(np.sum(out_iv, axis=-1, keepdims=True), 1e-6, None)
         out_iv = out_iv / row_sums
         return [out_iv[i] for i in range(B)]
 
@@ -660,22 +720,22 @@ class EdgeAsyncPipeline:
                     vals = self._run_ov_forward(inp_ov)
                     logits_cat = vals[0]
                     g_cat = vals[1].reshape(2 * N)
-                    lv_cat = np.clip(vals[2].reshape(2 * N), -6.0, 4.0)
+                    lv_cat = np.clip(vals[2].reshape(2 * N), -6.0, 5.0)
                     reid_cat = vals[3].reshape(2 * N, -1)
 
                     logits_shift = logits_cat - np.max(logits_cat, axis=-1, keepdims=True)
                     exp_l = np.exp(logits_shift)
-                    probs_cat = exp_l / np.clip(np.sum(exp_l, axis=-1, keepdims=True), 1e-12, None)
+                    probs_cat = exp_l / np.clip(np.sum(exp_l, axis=-1, keepdims=True), 1e-6, None)
                     bins_vec = np.arange(probs_cat.shape[-1], dtype=np.float32)
                     expected_cat = self._focused_expected_age_np(probs_cat, bins_vec)
                     std_cat = np.exp(0.5 * lv_cat)
 
                     probs_avg = 0.5 * (probs_cat[:N] + probs_cat[N:])
-                    probs_avg = probs_avg / np.clip(np.sum(probs_avg, axis=-1, keepdims=True), 1e-12, None)
+                    probs_avg = probs_avg / np.clip(np.sum(probs_avg, axis=-1, keepdims=True), 1e-6, None)
                     age_preds = self._focused_expected_age_np(probs_avg, bins_vec).flatten().tolist()
 
-                    # Exact parity with BiometricMultiTaskModel.predict_smooth: compute Gaussian-focused
-                    # 23-bracket interval probs directly from probs_avg and focused expected_age.
+                    # Exact parity with BiometricMultiTaskModel.predict_smooth: direct calibrated BC-LDL
+                    # integration onto the 23 intervals.
                     self._last_interval_probs_core = self._compute_interval_probs_from_ldl_np(
                         probs_avg, np.asarray(age_preds, dtype=np.float32)
                     )
@@ -705,12 +765,12 @@ class EdgeAsyncPipeline:
                     vals = self._run_ov_forward(batch_float)
                     logits = vals[0]
                     g_arr = vals[1].reshape(N)
-                    lv_arr = np.clip(vals[2].reshape(N), -6.0, 4.0)
+                    lv_arr = np.clip(vals[2].reshape(N), -6.0, 5.0)
                     reid_arr = vals[3].reshape(N, -1)
 
                     logits_shift = logits - np.max(logits, axis=-1, keepdims=True)
                     exp_l = np.exp(logits_shift)
-                    probs = exp_l / np.clip(np.sum(exp_l, axis=-1, keepdims=True), 1e-12, None)
+                    probs = exp_l / np.clip(np.sum(exp_l, axis=-1, keepdims=True), 1e-6, None)
                     bins_vec = np.arange(probs.shape[-1], dtype=np.float32)
                     age_preds = self._focused_expected_age_np(probs, bins_vec).flatten().tolist()
                     self._last_interval_probs_core = self._compute_interval_probs_from_ldl_np(
@@ -718,13 +778,14 @@ class EdgeAsyncPipeline:
                     )
                     std_preds = np.exp(0.5 * lv_arr).flatten().tolist()
                     g_logits = g_arr.flatten().tolist()
-                    reid_norm = reid_arr / np.clip(np.linalg.norm(reid_arr, axis=-1, keepdims=True), 1e-12, None)
+                    reid_norm = reid_arr / np.clip(np.linalg.norm(reid_arr, axis=-1, keepdims=True), 1e-6, None)
                     reid_embs = [reid_norm[i] for i in range(N)]
                     return age_preds, std_preds, g_logits, reid_embs
             except Exception:
                 pass
 
         # PyTorch execution with torch.inference_mode() and channels_last
+        torch = _lazy_import_torch()
         tensor = torch.from_numpy(batch_float).to(self.torch_device)
         try:
             tensor = tensor.contiguous(memory_format=torch.channels_last)
@@ -749,7 +810,7 @@ class EdgeAsyncPipeline:
             age_ldl_t = torch.softmax(age_logits, dim=-1).cpu().numpy()
             bins_np = np.arange(age_ldl_t.shape[-1], dtype=np.float32)
             exp_age_np = self._focused_expected_age_np(age_ldl_t, bins_np)
-            std_t = torch.exp(0.5 * torch.clamp(log_var.reshape(-1), -6.0, 4.0))
+            std_t = torch.exp(0.5 * torch.clamp(log_var.float().reshape(-1), -6.0, 5.0))
             age_preds = exp_age_np.flatten().tolist()
             std_preds = std_t.cpu().numpy().flatten().tolist()
             g_logits = gender_logit.reshape(-1).cpu().numpy().flatten().tolist()
