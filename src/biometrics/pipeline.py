@@ -147,7 +147,7 @@ class BiometricPipeline:
         """Normalizes tuple/list model outputs with exact BiometricMultiTaskModel parity."""
         import torch
         import torch.nn.functional as F
-        from .estimation.backbone import BiometricMultiTaskModel
+        from .estimation.backbone import BiometricMultiTaskModel, soft_bound_log_variance
 
         age_logits, gender_logit, log_var = out[0], out[1], out[2]
         age_ldl_t = F.softmax(age_logits, dim=-1)
@@ -167,7 +167,9 @@ class BiometricPipeline:
             "expected_age": exp_age_t,
             "age_interval_probs": iv_tensor,
             "gender_prob": torch.sigmoid(gender_logit.reshape(-1)),
-            "aleatoric_std": torch.exp(0.5 * torch.clamp(log_var.float().reshape(-1), -6.0, 5.0)),
+            "aleatoric_std": torch.exp(
+                0.5 * soft_bound_log_variance(log_var.float().reshape(-1), min_log_var=-6.0, max_log_var=5.0)
+            ),
         }
 
     def _run_estimator_forward(self, tensor: Any, target_dev: Any) -> Dict[str, Any]:

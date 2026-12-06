@@ -350,10 +350,30 @@ class CAGradMultiTaskProjector:
         names = list(flat_grads.keys())
         vecs = torch.stack([flat_grads[nm] for nm in names], dim=0)
         k = int(vecs.shape[0])
-        _, telemetry = self.resolve_flat_gradients(flat_grads)
+        gram_t = torch.matmul(vecs, vecs.t())
+        norms = torch.sqrt(torch.clamp(torch.diag(gram_t), min=self.eps * self.eps))
 
-        # Compute exact non-negative CAGrad scalar task multipliers alpha_i = (1 + c*||g0||/||gw|| * k * w_i) / (1 + c^2)
-        gram_np = torch.matmul(vecs, vecs.t()).cpu().numpy().astype(np.float64)
+        pairwise_cos: Dict[str, float] = {}
+        num_conflicts = 0
+        for i in range(k):
+            for j in range(i + 1, k):
+                c_ij = float(torch.clamp(gram_t[i, j] / (norms[i] * norms[j] + self.eps), -1.0, 1.0).item())
+                pairwise_cos[f"cos_{names[i]}_{names[j]}"] = round(c_ij, 5)
+                if c_ij < 0.0:
+                    num_conflicts += 1
+
+        def _find_pair_cos(tok_a: Tuple[str, ...], tok_b: Tuple[str, ...]) -> Optional[float]:
+            idx_a = next((idx for idx, nm in enumerate(names) if any(t in nm.lower() for t in tok_a)), None)
+            idx_b = next((idx for idx, nm in enumerate(names) if any(t in nm.lower() for t in tok_b)), None)
+            if idx_a is None or idx_b is None or idx_a == idx_b:
+                return None
+            return round(
+                float(torch.clamp(gram_t[idx_a, idx_b] / (norms[idx_a] * norms[idx_b] + self.eps), -1.0, 1.0).item()),
+                5,
+            )
+
+        # Solve CAGrad dual ONCE for exact non-negative scalar task multipliers alpha_i >= 0
+        gram_np = gram_t.cpu().numpy().astype(np.float64)
         w_np, gw_norm = self._solve_cagrad_dual(gram_np)
         g0_norm = float(torch.norm(vecs.mean(dim=0)).item())
         scale_div = (1.0 + self.cagrad_c ** 2) if self.rescale == 1 else 1.0
@@ -365,7 +385,17 @@ class CAGradMultiTaskProjector:
                 a_i = 1.0
             alpha_map[nm] = float(np.clip(a_i, 0.15, 3.0))
 
-        telemetry["effective_loss_multipliers"] = {nm: round(alpha_map[nm], 4) for nm in names}
+        telemetry: Dict[str, Any] = {
+            "mode": self.mode,
+            "num_tasks": k,
+            "num_conflicts": num_conflicts,
+            "cos_age_gender": _find_pair_cos(("age", "sup"), ("gender",)),
+            "cos_age_reid": _find_pair_cos(("age", "sup"), ("reid", "cons")),
+            "cos_age_distill": _find_pair_cos(("age", "sup"), ("distill", "kd")),
+            "pairwise_cos": pairwise_cos,
+            "task_weights": {names[i]: round(float(w_np[i]), 4) for i in range(k)},
+            "effective_loss_multipliers": {nm: round(alpha_map[nm], 4) for nm in names},
+        }
         self.last_telemetry = telemetry
         self.telemetry_history.append(telemetry)
         if len(self.telemetry_history) > 256:
@@ -729,7 +759,7 @@ def apply_manifold_biometric_mixup(
     mixed_teacher: Optional[Dict[str, torch.Tensor]] = None
     if teacher_batch is not None:
         mixed_teacher = dict(teacher_batch)
-        for tk in ("teacher_age_probs", "teacher_fine_interval_logits", "teacher_gender_logit", "teacher_age_agreement", "teacher_acmd_weight", "teacher_gender_consensus"):
+        for tk in ("teacher_age_probs", "teacher_age_agreement", "teacher_acmd_weight", "teacher_gender_consensus"):
             if tk in mixed_teacher and torch.is_tensor(mixed_teacher[tk]) and mixed_teacher[tk].shape[0] == B:
                 tv = mixed_teacher[tk]
                 mixed_teacher[tk] = lam * tv + (1.0 - lam) * tv[perm]
@@ -739,11 +769,29 @@ def apply_manifold_biometric_mixup(
             mixed_teacher["teacher_age_probs"] = tp
             mixed_teacher["teacher_age_logits"] = torch.log(torch.clamp(tp, min=1e-6))
         elif "teacher_age_logits" in mixed_teacher and torch.is_tensor(mixed_teacher["teacher_age_logits"]) and mixed_teacher["teacher_age_logits"].shape[0] == B:
-            tl = mixed_teacher["teacher_age_logits"]
-            mixed_teacher["teacher_age_logits"] = lam * tl + (1.0 - lam) * tl[perm]
+            tp = torch.softmax(mixed_teacher["teacher_age_logits"].float(), dim=-1)
+            tp = lam * tp + (1.0 - lam) * tp[perm]
+            tp = tp / torch.clamp(tp.sum(dim=-1, keepdim=True), min=1e-6)
+            mixed_teacher["teacher_age_probs"] = tp
+            mixed_teacher["teacher_age_logits"] = torch.log(torch.clamp(tp, min=1e-6))
+        # Blend 23-bracket interval & gender teacher logits in probability space (never extreme-logit skew!)
+        if "teacher_fine_interval_logits" in mixed_teacher and torch.is_tensor(mixed_teacher["teacher_fine_interval_logits"]) and mixed_teacher["teacher_fine_interval_logits"].shape[0] == B:
+            iv_p = torch.softmax(mixed_teacher["teacher_fine_interval_logits"].float(), dim=-1)
+            iv_m = lam * iv_p + (1.0 - lam) * iv_p[perm]
+            iv_m = iv_m / torch.clamp(iv_m.sum(dim=-1, keepdim=True), min=1e-6)
+            mixed_teacher["teacher_fine_interval_logits"] = torch.log(torch.clamp(iv_m, min=1e-6))
+        if "teacher_gender_logit" in mixed_teacher and torch.is_tensor(mixed_teacher["teacher_gender_logit"]) and mixed_teacher["teacher_gender_logit"].shape[0] == B:
+            gp = torch.sigmoid(mixed_teacher["teacher_gender_logit"].float())
+            gp_m = torch.clamp(lam * gp + (1.0 - lam) * gp[perm], min=1e-4, max=1.0 - 1e-4)
+            mixed_teacher["teacher_gender_logit"] = torch.log(gp_m / (1.0 - gp_m))
         mixed_teacher["teacher_reid_mask"] = torch.zeros(B, device=images.device, dtype=torch.float32)
-        if "teacher_has_reid_512" in mixed_teacher and torch.is_tensor(mixed_teacher["teacher_has_reid_512"]):
-            mixed_teacher["teacher_has_reid_512"] = torch.zeros_like(mixed_teacher["teacher_has_reid_512"])
+        for z_k in ("teacher_has_reid_512", "teacher_has_rel_features", "teacher_has_rel_feat_512", "teacher_has_farl_512"):
+            if z_k in mixed_teacher and torch.is_tensor(mixed_teacher[z_k]):
+                mixed_teacher[z_k] = torch.zeros_like(mixed_teacher[z_k])
+        for rf_k in ("teacher_rel_features", "rel_features", "teacher_feat", "teacher_farl_512"):
+            if rf_k in mixed_teacher and torch.is_tensor(mixed_teacher[rf_k]) and mixed_teacher[rf_k].shape[0] == B:
+                rv = mixed_teacher[rf_k].float()
+                mixed_teacher[rf_k] = torch.nn.functional.normalize(lam * rv + (1.0 - lam) * rv[perm], p=2, dim=-1, eps=1e-6)
 
     return mixed_images, mixed_targets, mixed_teacher, True
 

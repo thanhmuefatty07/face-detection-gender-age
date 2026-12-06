@@ -95,7 +95,16 @@ bootstrap_process_thread_env()
 
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
-import torch  # noqa: E402
+
+
+def _get_torch(load_if_missing: bool = False) -> Any:
+    """Returns loaded `torch` module without forcing a ~350 MiB import on OpenVINO-only edge runs."""
+    mod = sys.modules.get("torch")
+    if mod is not None or not load_if_missing:
+        return mod
+    import torch as _torch
+
+    return _torch
 
 
 @contextmanager
@@ -252,7 +261,7 @@ class HardwareResourceManager:
             return False
 
     @classmethod
-    def detect_memory_resources(cls) -> Dict[str, Any]:
+    def detect_memory_resources(cls, load_torch: bool = False) -> Dict[str, Any]:
         """Queries physical system RAM and GPU VRAM capacity/availability without external dependencies."""
         total_ram_mb = 8192
         avail_ram_mb = 4096
@@ -335,14 +344,15 @@ class HardwareResourceManager:
 
         vram_total_mb = 0
         gpu_name = "None"
-        if torch.cuda.is_available():
+        _torch = _get_torch(load_if_missing=load_torch)
+        if _torch is not None and _torch.cuda.is_available():
             try:
-                props = torch.cuda.get_device_properties(0)
+                props = _torch.cuda.get_device_properties(0)
                 vram_total_mb = int(props.total_memory // (1024 * 1024))
                 gpu_name = str(props.name)
             except Exception:
                 pass
-        elif getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
+        elif _torch is not None and getattr(_torch.backends, "mps", None) and _torch.backends.mps.is_available():
             gpu_name = "Apple Silicon MPS"
             vram_total_mb = total_ram_mb
             if sys.platform == "darwin":
@@ -453,30 +463,40 @@ class HardwareResourceManager:
         elevate_priority: bool = True,
         bind_affinity: bool = True,
         force: bool = False,
+        configure_torch: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """
-        Applies deep process-level thread, SIMD, OpenCV, MKL/OpenMP, and PyTorch optimizations.
+        Applies deep process-level thread, SIMD, OpenCV, MKL/OpenMP, and optional PyTorch optimizations.
         Prevents thread oversubscription between OpenCV and PyTorch/OpenVINO thread pools.
-        Idempotent after initial call (unless `force=True`) so macOS startup does not re-spawn
-        redundant `sysctl`/`vm_stat` subprocesses, while still pinning the calling thread QoS.
+        When `configure_torch=False` (or `None` before `torch` is imported), skips importing `torch`
+        so direct OpenVINO `.xml`/`.onnx` edge deployment stays 100% torch-free (~210 MiB RSS).
         """
+        want_torch = ("torch" in sys.modules) if configure_torch is None else bool(configure_torch)
         if cls._initialized and cls._cached_profile is not None and not force:
-            if elevate_priority:
-                qos_applied = cls.set_thread_qos("user_interactive")
-                if qos_applied and not cls._cached_profile.get("apple_qos_pcore_pinned", False):
-                    with cls._init_lock:
-                        if cls._cached_profile is not None:
-                            updated = dict(cls._cached_profile)
-                            updated["apple_qos_pcore_pinned"] = True
-                            cls._cached_profile = updated
-            return dict(cls._cached_profile)
+            if want_torch and not cls._cached_profile.get("_torch_configured", False):
+                force = True
+            else:
+                if elevate_priority:
+                    qos_applied = cls.set_thread_qos("user_interactive")
+                    if qos_applied and not cls._cached_profile.get("apple_qos_pcore_pinned", False):
+                        with cls._init_lock:
+                            if cls._cached_profile is not None:
+                                updated = dict(cls._cached_profile)
+                                updated["apple_qos_pcore_pinned"] = True
+                                cls._cached_profile = updated
+                return dict(cls._cached_profile)
 
         with cls._init_lock:
-            if cls._initialized and cls._cached_profile is not None and not force:
+            if (
+                cls._initialized
+                and cls._cached_profile is not None
+                and not force
+                and (not want_torch or cls._cached_profile.get("_torch_configured", False))
+            ):
                 cached = dict(cls._cached_profile)
             else:
                 topo = cls.detect_cpu_topology()
-                mem_info = cls.detect_memory_resources()
+                mem_info = cls.detect_memory_resources(load_torch=want_torch)
                 intra = topo["optimal_intra_threads"]
                 cv_threads = topo["optimal_opencv_threads"]
 
@@ -499,23 +519,33 @@ class HardwareResourceManager:
                 except Exception:
                     pass
 
-                try:
-                    torch.set_num_threads(intra)
-                except Exception:
-                    pass
-
-                try:
-                    if hasattr(torch.backends, "mkldnn"):
-                        torch.backends.mkldnn.enabled = True
-                    if hasattr(torch.backends, "cudnn") and torch.cuda.is_available():
-                        torch.backends.cudnn.benchmark = True
-                        torch.backends.cudnn.allow_tf32 = True
-                    if hasattr(torch.backends, "cuda") and hasattr(torch.backends.cuda, "matmul"):
-                        torch.backends.cuda.matmul.allow_tf32 = True
-                    if hasattr(torch, "set_float32_matmul_precision"):
-                        torch.set_float32_matmul_precision("high")
-                except Exception:
-                    pass
+                _torch = _get_torch(load_if_missing=want_torch) if want_torch else None
+                torch_threads = int(intra)
+                cuda_avail = False
+                mps_avail = False
+                if _torch is not None:
+                    try:
+                        _torch.set_num_threads(intra)
+                    except Exception:
+                        pass
+                    try:
+                        if hasattr(_torch.backends, "mkldnn"):
+                            _torch.backends.mkldnn.enabled = True
+                        if hasattr(_torch.backends, "cudnn") and _torch.cuda.is_available():
+                            _torch.backends.cudnn.benchmark = True
+                            _torch.backends.cudnn.allow_tf32 = True
+                        if hasattr(_torch.backends, "cuda") and hasattr(_torch.backends.cuda, "matmul"):
+                            _torch.backends.cuda.matmul.allow_tf32 = True
+                        if hasattr(_torch, "set_float32_matmul_precision"):
+                            _torch.set_float32_matmul_precision("high")
+                    except Exception:
+                        pass
+                    try:
+                        torch_threads = int(_torch.get_num_threads())
+                    except Exception:
+                        torch_threads = int(intra)
+                    cuda_avail = bool(_torch.cuda.is_available())
+                    mps_avail = bool(getattr(_torch.backends, "mps", None) and _torch.backends.mps.is_available())
 
                 os_status = cls.elevate_process_priority_and_affinity(
                     elevate_priority=elevate_priority,
@@ -528,11 +558,12 @@ class HardwareResourceManager:
                     **mem_info,
                     **os_status,
                     "apple_qos_pcore_pinned": bool(qos_applied),
-                    "torch_threads": int(torch.get_num_threads()),
+                    "torch_threads": torch_threads,
                     "opencv_threads": int(cv2.getNumThreads()),
                     "opencv_simd_optimized": bool(cv2.useOptimized()),
-                    "cuda_available": bool(torch.cuda.is_available()),
-                    "mps_available": bool(getattr(torch.backends, "mps", None) and torch.backends.mps.is_available()),
+                    "cuda_available": cuda_avail,
+                    "mps_available": mps_avail,
+                    "_torch_configured": bool(_torch is not None),
                 }
                 cls._initialized = True
                 cls._cached_profile = profile
@@ -566,8 +597,13 @@ class HardwareResourceManager:
         """
         req = str(requested_device or "auto").strip().lower()
 
-        has_cuda = bool(torch.cuda.is_available())
-        has_mps = bool(getattr(torch.backends, "mps", None) and torch.backends.mps.is_available())
+        if req in ("openvino", "ov", "ov_cpu", "ov_gpu", "intel_gpu") and use_openvino is not False:
+            has_cuda = False
+            has_mps = False
+        else:
+            _torch = _get_torch(load_if_missing=True)
+            has_cuda = bool(_torch.cuda.is_available())
+            has_mps = bool(getattr(_torch.backends, "mps", None) and _torch.backends.mps.is_available())
         ov_devices: List[str] = []
         try:
             import openvino as ov
@@ -611,15 +647,16 @@ class HardwareResourceManager:
     @staticmethod
     def release_unused_memory(force_gc: bool = False) -> None:
         """Frees unused accelerator cache (CUDA / Apple Metal MPS) and optionally runs GC."""
-        if torch.cuda.is_available():
+        _torch = _get_torch(load_if_missing=False)
+        if _torch is not None and _torch.cuda.is_available():
             try:
-                torch.cuda.empty_cache()
+                _torch.cuda.empty_cache()
             except Exception:
                 pass
-        elif getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
+        elif _torch is not None and getattr(_torch.backends, "mps", None) and _torch.backends.mps.is_available():
             try:
-                if hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
-                    torch.mps.empty_cache()
+                if hasattr(_torch, "mps") and hasattr(_torch.mps, "empty_cache"):
+                    _torch.mps.empty_cache()
             except Exception:
                 pass
         if force_gc:

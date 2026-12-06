@@ -89,11 +89,13 @@ def map_provenance_label_to_id(label: Any) -> int:
             return ival
         return PROVENANCE_AGNOSTIC_ID
     s = str(label).strip().lower()
-    if not s or s in ("auto", "agnostic", "unknown", "none", "nan"):
+    if not s or s in ("auto", "agnostic", "unknown", "none", "nan", "null", "mixed", "interval"):
         return PROVENANCE_AGNOSTIC_ID
-    if "chron" in s or "dob" in s:
+    if "interval" in s:
+        return PROVENANCE_AGNOSTIC_ID
+    if "chron" in s or "dob" in s or "birth" in s or "passport" in s or "verified" in s:
         return PROVENANCE_CHRONOLOGICAL_ID
-    if "apparent" in s or "perceived" in s or "crowd" in s or "interval" in s:
+    if "appar" in s or "perceiv" in s or "crowd" in s or "estim" in s:
         return PROVENANCE_APPARENT_ID
     return PROVENANCE_AGNOSTIC_ID
 
@@ -1414,6 +1416,8 @@ class BiometricMultiTaskModel(nn.Module):
         }
         if z_hf is not None:
             out["z_hf"] = z_hf.to(dtype=post_dtype)
+        if self.training:
+            out["s4_feat"] = s4
         if self.morph_orth_proj is not None:
             out["z_morph_orth"] = F.normalize(
                 self.morph_orth_proj(z_fused).to(dtype=post_dtype), p=2, dim=-1, eps=1e-6
@@ -1693,6 +1697,7 @@ __all__ = [
     "PROVENANCE_CHRONOLOGICAL_ID",
     "PROVENANCE_APPARENT_ID",
     "PROVENANCE_AGNOSTIC_ID",
+    "PROVENANCE_UNKNOWN_ID",
     "NUM_PROVENANCE_MODES",
     "soft_bound_log_variance",
     "map_provenance_label_to_id",

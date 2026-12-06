@@ -12,6 +12,7 @@ Integrates:
 from __future__ import annotations
 import hashlib
 from pathlib import Path
+import platform
 import re
 import threading
 import time
@@ -69,7 +70,6 @@ class EdgeAsyncPipeline:
         reid_refresh_interval: int = 30,
         ov_inference_precision: Optional[str] = None,
     ):
-        self.hw_profile = HardwareResourceManager.optimize_process_resources()
         req_ov = True if use_openvino is None else bool(use_openvino)
         self._direct_ov_model_path: Optional[Path] = None
         if checkpoint_path is not None:
@@ -77,8 +77,17 @@ class EdgeAsyncPipeline:
             if _cand_ov.is_file() and _cand_ov.suffix.lower() in (".xml", ".onnx") and req_ov and ov is not None:
                 self._direct_ov_model_path = _cand_ov
 
+        _direct_torch_free = bool(
+            self._direct_ov_model_path is not None
+            and str(device).strip().lower() in ("cpu", "auto", "openvino")
+        )
+        self._explicit_target_size: bool = target_size is not None
+        self.hw_profile = HardwareResourceManager.optimize_process_resources(
+            configure_torch=(False if _direct_torch_free else None)
+        )
+
         # Avoid importing torch on direct OpenVINO .xml/.onnx edge deployment (cuts Edge RSS ~300-450 MiB!)
-        if self._direct_ov_model_path is not None and str(device).strip().lower() in ("cpu", "auto", "openvino"):
+        if _direct_torch_free:
             self.hw_config = {
                 "torch_device": "cpu",
                 "ov_device": "CPU",
@@ -374,6 +383,15 @@ class EdgeAsyncPipeline:
             ov_model = None
             if self._direct_ov_model_path is not None and self._direct_ov_model_path.is_file():
                 ov_model = core.read_model(str(self._direct_ov_model_path))
+                if not getattr(self, "_explicit_target_size", False):
+                    try:
+                        ps = ov_model.inputs[0].partial_shape
+                        if len(ps) == 4 and ps[2].is_static and ps[3].is_static and ps[2].get_length() == ps[3].get_length():
+                            inferred_sz = int(ps[2].get_length())
+                            if inferred_sz >= 64:
+                                self.target_size = inferred_sz
+                    except Exception:
+                        pass
             elif cached_xml is not None and cached_xml.exists() and cached_xml.with_suffix(".bin").exists():
                 try:
                     ov_model = core.read_model(str(cached_xml))
@@ -417,16 +435,11 @@ class EdgeAsyncPipeline:
                 )
             ov_model.validate_nodes_and_infer_types()
 
-            compile_props: Dict[str, Any] = {"PERFORMANCE_HINT": "LATENCY"}
-            if self.ov_inference_precision:
-                compile_props["INFERENCE_PRECISION_HINT"] = self.ov_inference_precision
-            if ov_dev == "CPU":
-                compile_props["INFERENCE_NUM_THREADS"] = int(
-                    self.hw_profile.get(
-                        "optimal_intra_threads",
-                        self.hw_profile.get("logical_cores", 4),
-                    )
-                )
+            compile_props = self._build_ov_compile_props(
+                ov_dev=ov_dev,
+                hw_profile=self.hw_profile,
+                ov_inference_precision=self.ov_inference_precision,
+            )
 
             try:
                 compiled = core.compile_model(ov_model, ov_dev, compile_props)
@@ -436,10 +449,35 @@ class EdgeAsyncPipeline:
             self.ov_compiled_model = compiled
             self.ov_infer_request = compiled.create_infer_request()
             self._ov_source_model_id = id(self.model) if self.model is not None else None
-        except Exception:
+        except Exception as exc:
             self.ov_compiled_model = None
             self.ov_infer_request = None
             self._ov_source_model_id = None
+            if self._direct_ov_model_path is not None:
+                raise RuntimeError(
+                    f"Direct OpenVINO model load failed for {self._direct_ov_model_path}: {exc}"
+                ) from exc
+
+    @staticmethod
+    def _build_ov_compile_props(
+        ov_dev: str,
+        hw_profile: Dict[str, Any],
+        ov_inference_precision: Optional[str],
+    ) -> Dict[str, Any]:
+        compile_props: Dict[str, Any] = {"PERFORMANCE_HINT": "LATENCY"}
+        if ov_inference_precision:
+            compile_props["INFERENCE_PRECISION_HINT"] = ov_inference_precision
+        elif ov_dev == "CPU" and platform.machine().lower() in ("arm64", "aarch64"):
+            # Guard ARM64/Apple Silicon OpenVINO CPU plugin from silently defaulting to FP16 on GRN/Retinex
+            compile_props["INFERENCE_PRECISION_HINT"] = "f32"
+        if ov_dev == "CPU":
+            compile_props["INFERENCE_NUM_THREADS"] = int(
+                hw_profile.get(
+                    "optimal_intra_threads",
+                    hw_profile.get("logical_cores", 4),
+                )
+            )
+        return compile_props
 
     def _run_ov_forward(self, inp: np.ndarray) -> List[np.ndarray]:
         """Executes forward pass using pre-allocated OpenVINO InferRequest when thread-local."""
@@ -661,12 +699,12 @@ class EdgeAsyncPipeline:
                     else:
                         iv_blend = 0.60 * z_im_iv[k] + 0.40 * r_im_iv[k]
                     iv_sum = float(np.sum(iv_blend))
-                    if iv_sum > 1e-12:
+                    if iv_sum > 1e-6:
                         interval_probs_list[orig_idx] = (iv_blend / iv_sum).astype(np.float32)
                 if reid_embs[orig_idx] is not None and z_im_reids[k] is not None:
                     r_sum = 0.5 * (reid_embs[orig_idx] + z_im_reids[k])
                     r_norm = float(np.linalg.norm(r_sum))
-                    if r_norm > 1e-12:
+                    if r_norm > 1e-6:
                         reid_embs[orig_idx] = (r_sum / r_norm).astype(np.float32)
 
         # Single unified environmental uncertainty multiplier scaling (preventing double inflation in process_frame)
@@ -702,7 +740,16 @@ class EdgeAsyncPipeline:
             if has_stem:
                 use_imagenet_norm = False
 
-        batch_arr = np.stack(crops, axis=0).transpose(0, 3, 1, 2)
+        tsz = int(self.target_size)
+        norm_crops = [
+            (
+                cv2.resize(c, (tsz, tsz), interpolation=cv2.INTER_LINEAR)
+                if (c.ndim == 3 and (c.shape[0] != tsz or c.shape[1] != tsz))
+                else c
+            )
+            for c in crops
+        ]
+        batch_arr = np.stack(norm_crops, axis=0).transpose(0, 3, 1, 2)
         if use_imagenet_norm:
             mean = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 3, 1, 1)
             std = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(1, 3, 1, 1)
@@ -758,7 +805,7 @@ class EdgeAsyncPipeline:
 
                     g_logits = (0.5 * (g_cat[:N] + g_cat[N:])).flatten().tolist()
                     reid_avg = 0.5 * (reid_cat[:N] + reid_cat[N:])
-                    reid_norm = reid_avg / np.clip(np.linalg.norm(reid_avg, axis=-1, keepdims=True), 1e-12, None)
+                    reid_norm = reid_avg / np.clip(np.linalg.norm(reid_avg, axis=-1, keepdims=True), 1e-6, None)
                     reid_embs = [reid_norm[i] for i in range(N)]
                     return age_preds, std_preds, g_logits, reid_embs
                 else:
@@ -782,7 +829,11 @@ class EdgeAsyncPipeline:
                     reid_embs = [reid_norm[i] for i in range(N)]
                     return age_preds, std_preds, g_logits, reid_embs
             except Exception:
-                pass
+                if self.model is None:
+                    raise
+
+        if self.model is None:
+            raise RuntimeError("Direct OpenVINO pipeline has no compiled OpenVINO model or PyTorch fallback.")
 
         # PyTorch execution with torch.inference_mode() and channels_last
         torch = _lazy_import_torch()

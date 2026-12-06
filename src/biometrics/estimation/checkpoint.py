@@ -370,9 +370,16 @@ def infer_model_config_from_state_dict(state_dict: Dict[str, torch.Tensor]) -> D
     hf_dim = int(hf_w.shape[0]) if torch.is_tensor(hf_w) and hf_w.ndim == 2 else (128 if has_high_freq_branch else 0)
 
     has_repvit_keys = any(".token_mixer." in k or ".channel_mixer." in k for k in keys)
-    has_starnet_keys = any(".dwconv.conv." in k and ".f1." in k for k in keys)
+    has_starnet_keys = any(".dwconv.conv." in k for k in keys) and any(".f1." in k for k in keys)
     is_reparameterized = bool(
-        has_repvit_keys and any(".token_mixer.reparam." in k or ".reparam_conv." in k for k in keys)
+        has_repvit_keys
+        and (
+            any(".token_mixer.reparam." in k or ".reparam_conv." in k for k in keys)
+            or (
+                any(k.endswith(".token_mixer.weight") for k in keys)
+                and not any(".token_mixer.conv." in k for k in keys)
+            )
+        )
     )
 
     if has_repvit_keys:
