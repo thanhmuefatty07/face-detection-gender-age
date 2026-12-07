@@ -12,7 +12,6 @@ Integrates:
 from __future__ import annotations
 import hashlib
 from pathlib import Path
-import platform
 import re
 import threading
 import time
@@ -467,8 +466,9 @@ class EdgeAsyncPipeline:
         compile_props: Dict[str, Any] = {"PERFORMANCE_HINT": "LATENCY"}
         if ov_inference_precision:
             compile_props["INFERENCE_PRECISION_HINT"] = ov_inference_precision
-        elif ov_dev == "CPU" and platform.machine().lower() in ("arm64", "aarch64"):
-            # Guard ARM64/Apple Silicon OpenVINO CPU plugin from silently defaulting to FP16 on GRN/Retinex
+        elif ov_dev == "CPU":
+            # Guard ALL CPU targets (ARM64/Apple Silicon FP16 AND Intel Sapphire Rapids AMX_BF16)
+            # from silently dropping precision on GRN/Retinex unless caller overrides explicitly.
             compile_props["INFERENCE_PRECISION_HINT"] = "f32"
         if ov_dev == "CPU":
             compile_props["INFERENCE_NUM_THREADS"] = int(
