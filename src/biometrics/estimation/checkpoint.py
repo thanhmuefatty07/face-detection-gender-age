@@ -409,7 +409,10 @@ def infer_model_config_from_state_dict(state_dict: Dict[str, torch.Tensor]) -> D
     else:
         arch_variant = "legacy_v0"
 
-    use_photometric_stem = any(k.startswith("photometric_stem.") for k in keys)
+    use_photometric_stem = (
+        "photometric_stem.dw_conv.weight" in keys
+        or any(k.startswith("photometric_stem.pw_") for k in keys)
+    )
 
     cfg: Dict[str, Any] = {
         "backbone_name": backbone_name,

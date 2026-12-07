@@ -283,6 +283,36 @@ class PhotometricRetinexStem(nn.Module):
         return out.to(dtype=orig_dtype)
 
 
+class ImageNetAffineNorm(nn.Module):
+    """
+    Zero-parameter fixed `[-1, 1] -> ImageNet` affine normalizer for `--edge-stem light`
+    models (`use_photometric_stem=False, align_imagenet_norm=True`), preventing the ~2.2x
+    input-scale handicap on pretrained ConvNeXt-V2 / RepViT backbones while fusing to
+    zero runtime overhead in ONNX/OpenVINO/CoreML/MPS.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.register_buffer(
+            "imagenet_mean",
+            torch.tensor([0.485, 0.456, 0.406], dtype=torch.float32).view(1, 3, 1, 1),
+        )
+        self.register_buffer(
+            "imagenet_std",
+            torch.tensor([0.229, 0.224, 0.225], dtype=torch.float32).view(1, 3, 1, 1),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        orig_dtype = x.dtype
+        x_01 = (x.float() + 1.0) * 0.5
+        out = torch.clamp(
+            (x_01 - self.imagenet_mean.float()) / self.imagenet_std.float(),
+            min=-3.5,
+            max=3.5,
+        )
+        return out.to(dtype=orig_dtype)
+
+
 class EpidermalHighFreqBranch(nn.Module):
     """
     Lightweight Pure-CNN High-Frequency Epidermal Wrinkle Branch (CHRONOS V2):
@@ -1027,11 +1057,14 @@ class BiometricMultiTaskModel(nn.Module):
             eff_hf_dim = int(hf_dim) if hf_dim is not None else (64 if self.use_high_freq_branch else 0)
 
         self.hf_dim = int(eff_hf_dim) if self.use_high_freq_branch else 0
-        self.photometric_stem = (
-            PhotometricRetinexStem(channels=3, align_imagenet_norm=self.align_imagenet_norm)
-            if self.use_photometric_stem
-            else nn.Identity()
-        )
+        if self.use_photometric_stem:
+            self.photometric_stem: nn.Module = PhotometricRetinexStem(
+                channels=3, align_imagenet_norm=self.align_imagenet_norm
+            )
+        elif self.align_imagenet_norm:
+            self.photometric_stem = ImageNetAffineNorm()
+        else:
+            self.photometric_stem = nn.Identity()
         if self.use_high_freq_branch and self.hf_dim > 0:
             self.high_freq_branch: Optional[nn.Module] = EpidermalHighFreqBranch(
                 out_dim=self.hf_dim,
