@@ -571,6 +571,12 @@ def build_model_from_checkpoint(
                 model.gender_temperature = t_gen
         except (TypeError, ValueError):
             pass
+        try:
+            b_gen = float(cal_block.get("gender_bias", 0.0))
+            if math.isfinite(b_gen) and -5.0 <= b_gen <= 5.0:
+                model.gender_bias = b_gen
+        except (TypeError, ValueError):
+            pass
 
     return model, meta
 

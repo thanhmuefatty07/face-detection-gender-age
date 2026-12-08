@@ -1204,6 +1204,7 @@ class BiometricMultiTaskModel(nn.Module):
         # stored as plain floats so state_dict keys stay 100% strict=True compatible across all checkpoints).
         self.age_temperature: float = 1.0
         self.gender_temperature: float = 1.0
+        self.gender_bias: float = 0.0
         self.default_provenance_mode: str = "chronological"
         self._is_reparameterized: bool = False
 
@@ -1394,6 +1395,9 @@ class BiometricMultiTaskModel(nn.Module):
             t_age = float(getattr(self, "age_temperature", 1.0))
             if abs(t_age - 1.0) > 1e-6 and t_age > 0.0:
                 age_logits = age_logits / t_age
+            b_gen = float(getattr(self, "gender_bias", 0.0))
+            if abs(b_gen) > 1e-6:
+                gender_logit = gender_logit + b_gen
             t_gen = float(getattr(self, "gender_temperature", 1.0))
             if abs(t_gen - 1.0) > 1e-6 and t_gen > 0.0:
                 gender_logit = gender_logit / t_gen
