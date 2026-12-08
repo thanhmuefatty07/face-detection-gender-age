@@ -575,13 +575,45 @@ def build_model_from_checkpoint(
     return model, meta
 
 
-def _infer_layer_depth_id(param_name: str, max_backbone_layer: int = 12) -> int:
+def _collect_backbone_stage_block_counts(model: nn.Module) -> Dict[int, int]:
     """
-    Maps parameter names in BiometricMultiTaskModel / ConvNeXt-V2 to an ordinal depth ID
-    in [0 .. max_backbone_layer + 2]:
-      0: photometric_stem & backbone stem
-      1..max_backbone_layer: backbone stages 0..3 & internal depth blocks
-      max_backbone_layer + 1: multi-scale fusion & cross-scale global self-attention
+    Inspects actual per-stage block counts (`max_block_idx + 1`) across `backbone.*`
+    parameters so LLRD scales smoothly across shallow Edge CNNs (`convnextv2_pico`:
+    `[2, 2, 6, 2]`), mid-depth CNNs (`repvit_m1_5`: `[4, 4, 24, 4]`), and deep
+    Flagship backbones (`convnextv2_base`: `[3, 3, 27, 3]`).
+    Non-staged backbones (`layers.N` / `blocks.N`) are recorded under key `-1`.
+    """
+    max_block_by_stage: Dict[int, int] = {}
+    for name, _ in model.named_parameters():
+        if not name.startswith("backbone."):
+            continue
+        m_stage = re.search(r"stages[_.](\d+)", name)
+        if m_stage is not None:
+            s_idx = int(m_stage.group(1))
+            m_block = re.search(r"blocks[_.](\d+)", name)
+            b_idx = int(m_block.group(1)) if m_block is not None else 0
+            if s_idx not in max_block_by_stage or b_idx > max_block_by_stage[s_idx]:
+                max_block_by_stage[s_idx] = b_idx
+        else:
+            m_layer = re.search(r"(?:layers|blocks)[_.](\d+)", name)
+            if m_layer is not None:
+                l_idx = int(m_layer.group(1))
+                if -1 not in max_block_by_stage or l_idx > max_block_by_stage[-1]:
+                    max_block_by_stage[-1] = l_idx
+    return {s_idx: max_b + 1 for s_idx, max_b in max_block_by_stage.items()}
+
+
+def _infer_layer_depth_id(
+    param_name: str,
+    max_backbone_layer: int = 12,
+    stage_block_counts: Optional[Dict[int, int]] = None,
+) -> int:
+    """
+    Maps parameter names in BiometricMultiTaskModel / ConvNeXt-V2 / RepViT to an ordinal
+    depth ID in [0 .. max_backbone_layer + 2]:
+      0: backbone stem / patch_embed
+      1..max_backbone_layer: photometric_stem & backbone stages 0..3 (block-count-aware!)
+      max_backbone_layer + 1: multi-scale fusion, high-frequency branch & global attention
       max_backbone_layer + 2: prediction heads & orthogonal projection
     """
     if param_name.startswith("photometric_stem."):
@@ -589,24 +621,39 @@ def _infer_layer_depth_id(param_name: str, max_backbone_layer: int = 12) -> int:
     if param_name.startswith("backbone."):
         if "stem" in param_name or "patch_embed" in param_name:
             return 0
-        # timm ConvNeXt-V2 features_only names: backbone.stages_0.blocks.0..., backbone.stages_2.blocks.26...
+        # timm ConvNeXt-V2 / RepViT features_only names: backbone.stages_0.blocks.0..., backbone.stages_2.blocks.N...
         m_stage = re.search(r"stages[_.](\d+)", param_name)
         m_block = re.search(r"blocks[_.](\d+)", param_name)
         if m_stage is not None:
             stage_idx = int(m_stage.group(1))
-            block_idx = int(m_block.group(1)) if m_block is not None else 0
-            # ConvNeXt-V2-Base has [3, 3, 27, 3] blocks -> bucket into 12 depth levels
             if stage_idx == 0:
                 return 1
             if stage_idx == 1:
                 return 2
             if stage_idx == 2:
-                return min(max_backbone_layer - 1, 3 + (block_idx // 3))
+                s2_min = min(3, max(1, max_backbone_layer - 1))
+                s2_max = max(s2_min, max_backbone_layer - 1)
+                # Downsample transition precedes stage-2 block 0
+                if m_block is None:
+                    return s2_min
+                block_idx = int(m_block.group(1))
+                if stage_block_counts is not None and 2 in stage_block_counts:
+                    n_blocks = max(1, int(stage_block_counts[2]))
+                    span = max(0, s2_max - s2_min)
+                    scaled = s2_min + int(round(((block_idx + 1) / float(n_blocks)) * span))
+                    return max(s2_min, min(s2_max, scaled))
+                return min(s2_max, s2_min + (block_idx // 3))
             return max_backbone_layer
         # Generic timm ViT / Swin / EVA / CAFormer block depth fallback
         m_layer = re.search(r"(?:layers|blocks)[_.](\d+)", param_name)
         if m_layer is not None:
-            return min(max_backbone_layer, 1 + int(m_layer.group(1)) // 2)
+            l_idx = int(m_layer.group(1))
+            if stage_block_counts is not None and -1 in stage_block_counts:
+                n_layers = max(1, int(stage_block_counts[-1]))
+                span = max(0, max_backbone_layer - 1)
+                scaled = 1 + int(round(((l_idx + 1) / float(n_layers)) * span))
+                return max(1, min(max_backbone_layer, scaled))
+            return min(max_backbone_layer, 1 + l_idx // 2)
         return max_backbone_layer // 2
     if param_name.startswith("fusion.") or param_name.startswith("high_freq_branch."):
         return max_backbone_layer + 1
@@ -622,21 +669,27 @@ def build_llrd_param_groups(
     max_backbone_layer: int = 12,
 ) -> List[Dict[str, Any]]:
     """
-    Constructs AdamW parameter groups with Layer-wise Learning Rate Decay (LLRD = 0.75)
-    and automatic zero weight-decay exclusion for 1D biases, LayerNorm/GroupNorm, GRN,
+    Constructs AdamW parameter groups with block-count-aware Layer-wise Learning Rate Decay
+    (LLRD) and automatic zero weight-decay exclusion for 1D biases, LayerNorm/GroupNorm, GRN,
     LayerScale gammas, and positional embeddings.
 
-    Early ConvNeXt-V2 FCMAE epidermal filters receive lr = base_lr * (llrd ** (max_layer - depth)),
-    preserving natural skin microstructure while deep stages, 3-layer Cross-Scale Global Attention,
-    and biometric heads adapt cleanly without overfitting.
+    Early ConvNeXt-V2/RepViT epidermal filters receive lr = base_lr * (llrd ** (max_layer - depth)),
+    while stage-2 block depths automatically span [3 .. max_backbone_layer - 1] proportionally to
+    each backbone's true block count (`convnextv2_pico` 6 blocks, `repvit_m1_5` 24 blocks,
+    `convnextv2_base` 27 blocks) so shallow Edge CNNs are never over-attenuated.
     """
     decay_rate = float(max(0.1, min(1.0, llrd)))
+    stage_block_counts = _collect_backbone_stage_block_counts(model)
     buckets: Dict[Tuple[int, float, float], List[nn.Parameter]] = {}
 
     for name, param in model.named_parameters():
         if not param.requires_grad:
             continue
-        depth = _infer_layer_depth_id(name, max_backbone_layer=max_backbone_layer)
+        depth = _infer_layer_depth_id(
+            name,
+            max_backbone_layer=max_backbone_layer,
+            stage_block_counts=stage_block_counts,
+        )
         if depth >= max_backbone_layer + 2:
             lr = float(head_lr)
         elif depth == max_backbone_layer + 1:
