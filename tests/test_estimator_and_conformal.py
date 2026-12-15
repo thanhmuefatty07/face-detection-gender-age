@@ -168,20 +168,28 @@ def test_real_flagship_openvino_f32_vs_onnxruntime_cpu_parity(synthetic_face_cro
     res_ort_single = est_ort.predict(synthetic_face_crop_224, flip_tta=False)
     res_ort_tta = est_ort.predict(synthetic_face_crop_224, flip_tta=True)
 
+    # Numerical parity gates (single-pass & Flip-TTA):
+    # Strict FP32-vs-FP32 tolerances on CPUExecutionProvider; official <0.01y cross-runtime
+    # parity gate when ORT accelerates on Apple CoreML (ANE/GPU FP16) or CUDA.
+    is_ort_cpu_fp32 = est_ort.backend_name == "onnxruntime:CPUExecutionProvider"
+    max_age_tol = 1e-3 if is_ort_cpu_fp32 else 0.01
+    max_gender_tol = 1e-4 if is_ort_cpu_fp32 else 0.01
+    max_std_tol = 1e-3 if is_ort_cpu_fp32 else 0.02
+    min_reid_cos = 0.9999 if is_ort_cpu_fp32 else 0.999
+
     del est_ort
     gc.collect()
 
-    # Numerical parity gates (single-pass & Flip-TTA)
     for ov_r, ort_r in ((res_ov_single, res_ort_single), (res_ov_tta, res_ort_tta)):
         age_delta = abs(ov_r.age_expected - ort_r.age_expected)
         gender_delta = abs(ov_r.female_probability - ort_r.female_probability)
         std_delta = abs(ov_r.aleatoric_std - ort_r.aleatoric_std)
         reid_cos = float(np.dot(ov_r.reid_embedding, ort_r.reid_embedding))
 
-        assert age_delta < 1e-3, f"Age parity drift too large: {age_delta}"
-        assert gender_delta < 1e-4, f"Gender parity drift too large: {gender_delta}"
-        assert std_delta < 1e-3, f"Std parity drift too large: {std_delta}"
-        assert reid_cos > 0.9999, f"Re-ID cosine drift too large: {reid_cos}"
+        assert age_delta < max_age_tol, f"Age parity drift too large: {age_delta} (tol={max_age_tol})"
+        assert gender_delta < max_gender_tol, f"Gender parity drift too large: {gender_delta}"
+        assert std_delta < max_std_tol, f"Std parity drift too large: {std_delta}"
+        assert reid_cos > min_reid_cos, f"Re-ID cosine drift too large: {reid_cos}"
 
         # Structural & HUD invariants
         assert ov_r.reid_embedding.shape == (128,)
