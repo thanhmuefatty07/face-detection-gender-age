@@ -1,0 +1,112 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  lint-and-hygiene:
+    name: Lint, Syntax & Repo Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Ruff
+        run: python -m pip install --upgrade pip ruff
+
+      - name: Run Ruff lint
+        run: ruff check src/ tests/ run_client.py fetch_models.py
+
+      - name: Compile-check all Python files
+        run: python -m py_compile src/biometrics/*.py tests/*.py run_client.py fetch_models.py
+
+      - name: Check POSIX launcher shell syntax
+        run: |
+          bash -n run.sh
+          bash -n run.command
+
+      - name: Verify zero tracked binaries or credentials
+        run: |
+          python - <<'PY'
+          import re
+          import subprocess
+
+          files = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          forbidden = re.compile(
+              r"(\.(onnx|pt|pth|wds|parquet|npz|npy|key|pem)$|(^|/)(\.kaggle/|.*kaggle.*\.json|credentials\.json)$)",
+              re.IGNORECASE,
+          )
+          bad = [f for f in files if forbidden.search(f)]
+          if bad:
+              raise SystemExit(f"Forbidden tracked files detected: {bad}")
+          print(f"Repo hygiene OK: {len(files)} tracked files, 0 forbidden binaries/credentials.")
+          PY
+
+  test:
+    name: Test (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    needs: lint-and-hygiene
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: "3.11"
+          - os: ubuntu-latest
+            python-version: "3.12"
+          - os: windows-latest
+            python-version: "3.11"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install headless OpenCV system libraries (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgl1 libglib2.0-0t64 || sudo apt-get install -y --no-install-recommends libgl1 libglib2.0-0
+
+      - name: Install minimal Torch-free dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pytest
+
+      - name: Cache verified SCRFD-10G detector model
+        uses: actions/cache@v4
+        with:
+          path: models/scrfd_10g.onnx
+          key: scrfd-10g-5838f7fe053675b1
+
+      - name: Fetch and SHA-256-verify SCRFD-10G detector
+        run: python fetch_models.py --only scrfd_10g
+
+      - name: Verify CLI & HUD help entrypoints (Torch-free)
+        run: |
+          python run_client.py --help
+          python -m src.biometrics.cli --help
+
+      - name: Run full Torch-free test suite
+        run: pytest -v tests/
