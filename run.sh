@@ -1,4 +1,4 @@
 #!/usr/bin/env bash
-# One-Click Biometric Target Locker Launcher (macOS / Linux Terminal)
+# CHRONOS-HybridNet V2 Flagship + SCRFD-10G Launcher (macOS / Linux)
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 exec "$ROOT_DIR/run.command" "$@"

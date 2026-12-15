@@ -1,70 +1,79 @@
 """
-SOTA Facial Biometrics Toolkit: Decoupled Detection, Geometric Alignment, and Continuous LDL
+CHRONOS-HybridNet V2 Flagship + SCRFD-10G Torch-Free Biometric Runtime
+======================================================================
+Minimal public API for face detection, exact REF_224 alignment, calibrated
+Conformal-90 age-range + gender estimation, and 128-D Re-ID tracking.
 """
 
-from __future__ import annotations
-
-import os as _os
-import subprocess as _subprocess
-import sys as _sys
-
-__version__ = "2.0.0"
-
-_PREIMPORT_THREAD_KEYS = (
-    "OMP_NUM_THREADS",
-    "VECLIB_MAXIMUM_THREADS",
-    "OPENBLAS_NUM_THREADS",
-    "MKL_NUM_THREADS",
-    "NUMEXPR_NUM_THREADS",
-    "OMP_WAIT_POLICY",
-    "KMP_BLOCKTIME",
+from .conformal import (
+    CONFORMAL_AGE_BANDS,
+    FINE_AGE_INTERVALS,
+    ConformalAgeCalibrator,
+    ConformalInterval,
+    decode_age_bracket_23,
+    get_conformal_age_band,
+    get_fine_interval_for_age,
 )
+from .estimator import FlagshipEstimator
+from .geometry import (
+    ARCFACE_CANONICAL_112,
+    ARCFACE_CANONICAL_224,
+    OneEuroLandmarkFilter,
+    align_face_224,
+    estimate_head_pose,
+    umeyama_similarity_transform,
+)
+from .models import (
+    DEFAULT_MODELS_DIR,
+    MODEL_REGISTRY,
+    ModelArtifactSpec,
+    ModelIntegrityError,
+    ModelMissingError,
+    compute_sha256,
+    resolve_verified_model,
+    verify_all_models,
+)
+from .pipeline import AsyncBiometricPipeline, BiometricPipeline, draw_range_hud
+from .scrfd import SCRFDDetector, letterbox_640, vectorized_nms
+from .tracker import ByteTracker, STrack, TargetLocker, TrackDetection
+from .types import BiometricEstimate, BoundingBox, FaceDetection, HeadPose, TrackedFace
 
-
-def _bootstrap_package_thread_env() -> None:
-    """
-    Pure-stdlib pre-import bootstrap executed as soon as ANY `src.biometrics.*` module
-    is imported so native BLAS/OpenMP/Accelerate thread pools initialize with Apple Silicon
-    Performance-core counts before `cv2`, `numpy`, or `torch` load.
-    Short-circuits with zero subprocesses when env vars are already populated (e.g. `run.command`).
-    """
-    _os.environ.setdefault("OPENCV_LOG_LEVEL", "OFF")
-    _os.environ.setdefault("OPENCV_VIDEOIO_DEBUG", "0")
-    if all(_os.environ.get(k, "").strip() for k in _PREIMPORT_THREAD_KEYS):
-        return
-
-    threads: int | None = None
-    if _sys.platform == "darwin":
-        for key in ("hw.perflevel0.physicalcpu", "hw.physicalcpu"):
-            try:
-                res = _subprocess.run(
-                    ["sysctl", "-n", key],
-                    capture_output=True,
-                    text=True,
-                    timeout=1.5,
-                )
-                val = res.stdout.strip()
-                if res.returncode == 0 and val.isdigit() and int(val) > 0:
-                    threads = int(val)
-                    break
-            except Exception:
-                continue
-    if threads is None:
-        threads = max(1, int(_os.cpu_count() or 4))
-
-    t_str = str(threads)
-    defaults = {
-        "OMP_NUM_THREADS": t_str,
-        "VECLIB_MAXIMUM_THREADS": t_str,
-        "OPENBLAS_NUM_THREADS": t_str,
-        "MKL_NUM_THREADS": t_str,
-        "NUMEXPR_NUM_THREADS": t_str,
-        "OMP_WAIT_POLICY": "PASSIVE",
-        "KMP_BLOCKTIME": "0",
-    }
-    for k, v in defaults.items():
-        if not _os.environ.get(k, "").strip():
-            _os.environ[k] = v
-
-
-_bootstrap_package_thread_env()
+__all__ = [
+    "ARCFACE_CANONICAL_112",
+    "ARCFACE_CANONICAL_224",
+    "AsyncBiometricPipeline",
+    "BiometricEstimate",
+    "BiometricPipeline",
+    "BoundingBox",
+    "ByteTracker",
+    "CONFORMAL_AGE_BANDS",
+    "ConformalAgeCalibrator",
+    "ConformalInterval",
+    "DEFAULT_MODELS_DIR",
+    "FINE_AGE_INTERVALS",
+    "FaceDetection",
+    "FlagshipEstimator",
+    "HeadPose",
+    "MODEL_REGISTRY",
+    "ModelArtifactSpec",
+    "ModelIntegrityError",
+    "ModelMissingError",
+    "OneEuroLandmarkFilter",
+    "SCRFDDetector",
+    "STrack",
+    "TargetLocker",
+    "TrackDetection",
+    "TrackedFace",
+    "align_face_224",
+    "compute_sha256",
+    "decode_age_bracket_23",
+    "draw_range_hud",
+    "estimate_head_pose",
+    "get_conformal_age_band",
+    "get_fine_interval_for_age",
+    "letterbox_640",
+    "resolve_verified_model",
+    "umeyama_similarity_transform",
+    "vectorized_nms",
+    "verify_all_models",
+]
