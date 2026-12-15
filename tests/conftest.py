@@ -12,17 +12,6 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.biometrics.models import DEFAULT_MODELS_DIR, MODEL_REGISTRY  # noqa: E402
-
-
-def all_production_models_present() -> bool:
-    return all((DEFAULT_MODELS_DIR / spec.filename).is_file() for spec in MODEL_REGISTRY.values())
-
-
-@pytest.fixture(scope="session")
-def models_dir() -> Path:
-    return DEFAULT_MODELS_DIR
-
 
 @pytest.fixture
 def synthetic_face_crop_224() -> np.ndarray:

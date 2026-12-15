@@ -2,7 +2,7 @@
 CHRONOS-HybridNet V2 Flagship + SCRFD-10G Real-Time HUD Client (Torch-Free)
 ===========================================================================
 Clean webcam / video-file biometric overlay displaying calibrated range-only
-age intervals (default: Tight 60% [P20, P80], switchable live to 23-Bracket
+age intervals (default: Tight <=5y [P25, P75] IQR, switchable live to 23-Bracket
 or Conformal-90) powered by:
   - SCRFD-10G (`models/scrfd_10g.onnx`, fixed 640x640 letterbox, fail-closed)
   - Exact unweighted REF_224 Umeyama alignment
@@ -11,7 +11,7 @@ or Conformal-90) powered by:
 
 Controls:
   [Q] / [ESC]  Quit
-  [A]          Cycle age mode (Tight 60% -> Bracket 23 -> Conformal 90%)
+  [A]          Cycle age mode (Tight <=5y -> Bracket 23 -> Conformal 90%)
   [M]          Toggle horizontal webcam mirror (resets tracker)
   [R]          Reset tracker & temporal TargetLocker state
 """
@@ -211,7 +211,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--age-mode",
         choices=list(VALID_AGE_DISPLAY_MODES),
         default="tight",
-        help="Age interval display mode: 'tight' (60%% [P20,P80], default), 'bracket' (23 groups), or 'conformal90'.",
+        help="Age interval display mode: 'tight' (<=5y [P25,P75] IQR, default), 'bracket' (23 groups), or 'conformal90'.",
     )
     mirror_group = parser.add_mutually_exclusive_group()
     mirror_group.add_argument(

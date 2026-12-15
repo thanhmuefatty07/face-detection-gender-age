@@ -26,6 +26,7 @@ from src.biometrics.conformal import (
     FINE_AGE_INTERVALS,
     ConformalAgeCalibrator,
     ConformalInterval,
+    _round_half_up_int,
     compute_tight_age_interval,
     decode_age_bracket_23,
     get_conformal_age_band,
@@ -198,6 +199,11 @@ def test_real_flagship_openvino_f32_vs_onnxruntime_cpu_parity(synthetic_face_cro
         assert ov_r.reid_embedding.shape == (128,)
         assert math.isclose(float(np.linalg.norm(ov_r.reid_embedding)), 1.0, abs_tol=1e-4)
         assert 0 <= ov_r.age_range_90[0] <= ov_r.age_range_90[1] <= 100
+        assert ov_r.age_range_tight is not None
+        assert ort_r.age_range_tight is not None
+        assert ov_r.age_range_90[0] <= ov_r.age_range_tight[0] <= ov_r.age_range_tight[1] <= ov_r.age_range_90[1]
+        assert (ov_r.age_range_tight[1] - ov_r.age_range_tight[0]) <= 5
+        assert (ort_r.age_range_tight[1] - ort_r.age_range_tight[0]) <= 5
         assert re.match(r"^\d+-\d+y \| (Female|Male) \d+%$", ov_r.hud_label())
         assert f"{ov_r.age_expected:.1f}" not in ov_r.hud_label()
 
@@ -259,15 +265,16 @@ def test_estimator_microbatch_chunking_preserves_order_and_handles_empty(synthet
 
 def test_compute_tight_age_interval_clamping_min_width_and_fallback() -> None:
     ages = np.arange(101, dtype=np.float64)
-    # 1. Gaussian distribution around 28 with std=3 -> compact 4-6y tight interval strictly inside Conformal-90
+    # 1. Default Tight <=5y ([P25, P75] IQR) on Gaussian around 28 with std=3 -> compact 4y interval inside Conformal-90
     gauss = np.exp(-0.5 * ((ages - 28.0) / 3.0) ** 2)
     gauss = (gauss / gauss.sum()).astype(np.float32)
     conf_iv = ConformalInterval(age_lo=21, age_hi=35, label="21-35y", age_band="18-39", quantile_90=2.3205, sigma=3.0)
-    lo, hi, raw_lo, raw_hi = compute_tight_age_interval(28.0, gauss, conf_iv, lower_q=0.20, upper_q=0.80, min_width=2)
+    lo, hi, raw_lo, raw_hi = compute_tight_age_interval(28.0, gauss, conf_iv)
     assert conf_iv.age_lo <= lo <= hi <= conf_iv.age_hi
-    assert 4 <= (hi - lo) <= 6
-    assert math.isclose(raw_lo, 28.0 - 0.8416 * 3.0, abs_tol=0.15)
-    assert math.isclose(raw_hi, 28.0 + 0.8416 * 3.0, abs_tol=0.15)
+    assert 2 <= (hi - lo) <= 5
+    assert (lo, hi) == (26, 30)
+    assert math.isclose(raw_lo, 28.0 - 0.6745 * 3.0, abs_tol=0.15)
+    assert math.isclose(raw_hi, 28.0 + 0.6745 * 3.0, abs_tol=0.15)
 
     # 2. Sharp delta spike at age 28 -> enforces min_width=2 -> (27, 29)
     spike = np.zeros(101, dtype=np.float32)
@@ -286,14 +293,20 @@ def test_compute_tight_age_interval_clamping_min_width_and_fallback() -> None:
     c100 = ConformalInterval(age_lo=94, age_hi=100, label="94-100y", age_band="75+", quantile_90=4.17, sigma=1.4)
     assert compute_tight_age_interval(100.0, spike100, c100, min_width=2)[:2] == (98, 100)
 
-    # 4. Bimodal OOD distribution (50% at 15, 50% at 55) MUST stay clamped inside Conformal-90!
+    # 4. Bimodal OOD distribution (50% at 15, 50% at 55) stays clamped inside Conformal-90 AND <= 5y by default;
+    #    max_width=None still clamps strictly inside Conformal-90!
     bimodal = np.zeros(101, dtype=np.float32)
     bimodal[15] = 0.5
     bimodal[55] = 0.5
     narrow_conf = ConformalInterval(age_lo=28, age_hi=38, label="28-38y", age_band="18-39", quantile_90=2.32, sigma=2.0)
     lo_b, hi_b, raw_lo_b, raw_hi_b = compute_tight_age_interval(35.0, bimodal, narrow_conf, min_width=2)
-    assert (lo_b, hi_b) == (28, 38)
+    assert narrow_conf.age_lo <= lo_b <= hi_b <= narrow_conf.age_hi
+    assert (hi_b - lo_b) == 5
+    assert (raw_hi_b - raw_lo_b) <= 5.0
     assert narrow_conf.age_lo <= raw_lo_b <= raw_hi_b <= narrow_conf.age_hi
+
+    lo_uncap, hi_uncap, _, _ = compute_tight_age_interval(35.0, bimodal, narrow_conf, min_width=2, max_width=None)
+    assert (lo_uncap, hi_uncap) == (28, 38)
 
     # 5. Conformal-90 narrower than min_width=2 stays clamped within Conformal-90
     tiny_conf = ConformalInterval(age_lo=27, age_hi=28, label="27-28y", age_band="18-39", quantile_90=2.32, sigma=0.25)
@@ -302,7 +315,7 @@ def test_compute_tight_age_interval_clamping_min_width_and_fallback() -> None:
     # 6. Safe Gaussian fallback when probs_101 is None or NaN-corrupted
     lo_fb, hi_fb, _, _ = compute_tight_age_interval(28.0, None, conf_iv, min_width=2)
     assert conf_iv.age_lo <= lo_fb <= hi_fb <= conf_iv.age_hi
-    assert (hi_fb - lo_fb) >= 2
+    assert 2 <= (hi_fb - lo_fb) <= 5
 
     nan_probs = np.full(101, np.nan, dtype=np.float32)
     lo_nan, hi_nan, _, _ = compute_tight_age_interval(28.0, nan_probs, conf_iv, min_width=2)
@@ -329,6 +342,135 @@ def test_compute_tight_age_interval_clamping_min_width_and_fallback() -> None:
     )
     lo_ns, hi_ns, _, _ = compute_tight_age_interval(28.0, None, nan_sig_conf, min_width=2)
     assert (lo_ns, hi_ns) == (27, 29)
+
+
+def test_compute_tight_age_interval_max_width_5_skew_ood_ulp_and_validation() -> None:
+    ages = np.arange(101, dtype=np.float64)
+    wide_conf = ConformalInterval(age_lo=0, age_hi=100, label="0-100y", age_band="40-64", quantile_90=3.1245, sigma=18.0)
+
+    # 1. Sweep sharp -> typical -> very noisy Gaussians: natural 2-4y when confident, hard-capped at 5y when noisy
+    for std_val in (0.5, 1.5, 2.0, 3.0, 4.0, 6.0, 10.0, 20.0):
+        g = np.exp(-0.5 * ((ages - 34.0) / std_val) ** 2)
+        g = (g / g.sum()).astype(np.float32)
+        lo, hi, raw_lo, raw_hi = compute_tight_age_interval(34.0, g, wide_conf)
+        assert 2 <= (hi - lo) <= 5
+        assert (raw_hi - raw_lo) <= 5.0
+        if std_val <= 2.0:
+            assert (hi - lo) <= 3
+        if std_val >= 6.0:
+            assert (hi - lo) == 5
+
+    # 2. Skewed, bimodal, uniform OOD, and large-sigma Gaussian fallback all enforce hi - lo <= 5
+    right_skew = np.zeros(101, dtype=np.float32)
+    right_skew[24] = 0.70
+    right_skew[44] = 0.30
+    left_skew = np.zeros(101, dtype=np.float32)
+    left_skew[60] = 0.70
+    left_skew[35] = 0.30
+    uniform = np.full(101, 1.0 / 101.0, dtype=np.float32)
+
+    for exp_age, probs in (
+        (30.0, right_skew),
+        (52.5, left_skew),
+        (50.0, uniform),
+        (42.0, None),
+    ):
+        lo, hi, raw_lo, raw_hi = compute_tight_age_interval(exp_age, probs, wide_conf)
+        assert 0 <= lo <= hi <= 100
+        assert 2 <= (hi - lo) <= 5
+        assert (raw_hi - raw_lo) <= 5.0
+
+    # 3. Boundary ages near 0 and 100 with wide distributions stay inside [0, 100] and <= 5y
+    for edge_age in (0.0, 0.4, 1.2, 98.8, 99.6, 100.0):
+        lo, hi, raw_lo, raw_hi = compute_tight_age_interval(edge_age, uniform, wide_conf)
+        assert 0 <= lo <= hi <= 100
+        assert 2 <= (hi - lo) <= 5
+        assert (raw_hi - raw_lo) <= 5.0
+
+    # 4. Float64 ULP boundary rounding traps across power-of-2 exponents (2, 4, 8, 16, 32, 64),
+    #    including sub-ULP subtraction cancellation (e.g. 3.0 - 2^-51 where fl(5.5 - (0.5 - 2^-51)) == 5.0)
+    #    and min_width == max_width sharp-spike expansion!
+    from decimal import Decimal
+
+    ulp_centers = [
+        3.0 - 2.0**-51,
+        3.5 - 2.0**-51,
+        4.0 - 2.0**-51,
+        16.0 - 2.0**-49,
+        16.0 + 2.0**-48,
+        32.0 - 2.0**-48,
+        32.0 + 2.0**-47,
+        64.0 - 2.0**-47,
+        64.0 + 2.0**-46,
+        34.0 - 2.0**-47,
+        28.0 - 2.0**-48,
+        0.5,
+        99.5,
+    ]
+    for c in ulp_centers:
+        for probs in (uniform, None):
+            lo, hi, raw_lo, raw_hi = compute_tight_age_interval(c, probs, wide_conf, min_width=2, max_width=5)
+            assert 0 <= lo <= hi <= 100
+            assert (hi - lo) <= 5, f"ULP width breach at center={c!r}: ({lo}, {hi})"
+            assert (raw_hi - raw_lo) <= 5.0, f"Continuous ULP width breach at center={c!r}: ({raw_lo}, {raw_hi})"
+            assert (Decimal(raw_hi) - Decimal(raw_lo)) <= Decimal(5)
+            assert (_round_half_up_int(raw_hi) - _round_half_up_int(raw_lo)) <= 5
+
+    # Sharp-spike min_width == max_width expansion across power-of-2 binades never overshoots max_width
+    for eq_w in (1, 2, 3, 4, 5):
+        for exp_base in (2, 4, 8, 16, 32, 64):
+            c_ulp = float(exp_base) - math.ulp(float(exp_base - 1))
+            spike_c = np.zeros(101, dtype=np.float32)
+            spike_c[min(100, max(0, round(c_ulp)))] = 1.0
+            lo_e, hi_e, rlo_e, rhi_e = compute_tight_age_interval(
+                c_ulp, spike_c, wide_conf, min_width=eq_w, max_width=eq_w
+            )
+            assert (hi_e - lo_e) <= eq_w
+            assert (rhi_e - rlo_e) <= float(eq_w)
+            assert (Decimal(rhi_e) - Decimal(rlo_e)) <= Decimal(eq_w)
+
+    # Wide custom quantiles (0.01, 0.99) with narrow Conformal-90 (width 0, 1, 2) stay strictly clamped & <= 5y
+    for cw in (0, 1, 2):
+        narrow_ci = ConformalInterval(27, 27 + cw, f"27-{27 + cw}y", "18-39", 2.32, 0.25)
+        lo_q, hi_q, rlo_q, rhi_q = compute_tight_age_interval(
+            27.5, uniform, narrow_ci, lower_q=0.01, upper_q=0.99, min_width=2, max_width=5
+        )
+        assert narrow_ci.age_lo <= lo_q <= hi_q <= narrow_ci.age_hi
+        assert narrow_ci.age_lo <= rlo_q <= rhi_q <= narrow_ci.age_hi
+        assert (hi_q - lo_q) <= min(5, cw)
+
+    # 5. Exact equality min_width == max_width (including 0 and 3) & huge valid ints (no OverflowError)
+    lo3, hi3, _, _ = compute_tight_age_interval(34.0, uniform, wide_conf, min_width=3, max_width=3)
+    assert (hi3 - lo3) == 3
+    lo0, hi0, raw_lo0, raw_hi0 = compute_tight_age_interval(34.0, uniform, wide_conf, min_width=0, max_width=0)
+    assert lo0 == hi0 == 34
+    assert raw_lo0 == raw_hi0 == 34.0
+    lo_big, hi_big, _, _ = compute_tight_age_interval(34.0, uniform, wide_conf, min_width=2, max_width=10**400)
+    assert 0 <= lo_big <= hi_big <= 100
+    lo_big_min, hi_big_min, _, _ = compute_tight_age_interval(
+        34.0, uniform, wide_conf, min_width=10**400, max_width=None
+    )
+    assert (lo_big_min, hi_big_min) == (0, 100)
+
+    # 6. Strict parameter validation rejects invalid min_width / max_width / inverted bounds
+    for bad_kwargs in (
+        {"max_width": -1},
+        {"max_width": True},
+        {"max_width": False},
+        {"max_width": np.bool_(True)},
+        {"max_width": float("nan")},
+        {"max_width": float("inf")},
+        {"max_width": 4.5},
+        {"min_width": -1},
+        {"min_width": True},
+        {"min_width": np.bool_(False)},
+        {"min_width": float("nan")},
+        {"min_width": 1.5},
+        {"min_width": 4, "max_width": 3},
+        {"min_width": 6},  # conflicts with default max_width=5
+    ):
+        with pytest.raises(ValueError):
+            compute_tight_age_interval(28.0, uniform, wide_conf, **bad_kwargs)  # type: ignore[arg-type]
 
 
 def test_conformal_rejects_boolean_json_and_filters_nonfinite_probs() -> None:

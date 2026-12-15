@@ -6,10 +6,11 @@ baked `provenance_mode="chronological"` + Stage-3 `T_age=0.91598`,
 `T_gender=1.05945`, `gender_bias=+0.25`) with ZERO PyTorch imports:
   - OpenVINO CPU (`INFERENCE_PRECISION_HINT="f32"`, disk cache keyed by
     blake2b of `onnx_sha256 | f32 | ov_version`).
-  - ONNX Runtime (`CUDAExecutionProvider` / `CoreMLExecutionProvider` / `CPUExecutionProvider`).
+  - ONNX Runtime (`CUDAExecutionProvider` / `CPUExecutionProvider`; `CoreMLExecutionProvider`
+    strictly excluded to preserve exact FP32 Flip-TTA parity).
   - Exact `RGB float32 / 127.5 - 1.0` preprocessing (zero pre-Retinex mutation).
   - Optional single-batch Horizontal Flip-TTA.
-  - Exact 1D `pred_age`-band Mondrian Conformal-90 range + 23-bracket labels.
+  - Exact 1D `pred_age`-band Mondrian Conformal-90 range + Tight <=5y IQR + 23-bracket labels.
 """
 
 from __future__ import annotations
@@ -159,7 +160,6 @@ class FlagshipEstimator:
         self._ov_compiled = None
         self._ov_request = None
         self._ov_input_name: str = ""
-        self._ov_output_names: List[str] = []
 
         self._init_backend(str(backend).strip().lower())
 
@@ -259,7 +259,6 @@ class FlagshipEstimator:
         self._ov_compiled = compiled
         self._ov_request = self._ov_compiled.create_infer_request()
         self._ov_input_name = self._ov_compiled.inputs[0].any_name
-        self._ov_output_names = [out.any_name for out in self._ov_compiled.outputs]
         self.backend_name = "openvino:CPU:f32"
 
     def _run_forward(self, batch_nchw: np.ndarray) -> Dict[str, np.ndarray]:
@@ -375,6 +374,7 @@ class FlagshipEstimator:
                 probs_101=probs_101[i],
                 conformal_interval=conf_iv,
                 min_width=2,
+                max_width=5,
             )
 
             bracket_name, bracket_idx, bracket_conf, probs_23 = decode_age_bracket_23(

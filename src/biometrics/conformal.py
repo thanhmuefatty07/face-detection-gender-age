@@ -1,6 +1,6 @@
 """
-1D `pred_age`-Band Mondrian Conformal-90 Calibration & 23-Bracket Decoder
-=========================================================================
+Tight <=5y IQR, 1D `pred_age`-Band Mondrian Conformal-90 & 23-Bracket Decoder
+=============================================================================
 Loads the verified Stage-3 calibration JSON (`chronos_v2_flagship_calibration.json`)
 with strict RFC-8259 JSON parsing (rejecting NaN/Infinity) and computes exact
 1D `pred_age`-band Mondrian 90% prediction intervals:
@@ -9,7 +9,10 @@ with strict RFC-8259 JSON parsing (rejecting NaN/Infinity) and computes exact
     age_lo = max(0, round(pred_age - q_90 * sigma))
     age_hi = min(100, round(pred_age + q_90 * sigma))
 
-Also provides the 23 canonical 3-5 year age brackets across [0, 100].
+Also provides:
+  - `compute_tight_age_interval()`: default `Tight <=5y` (`[P25, P75]` 50% IQR)
+    clamped inside Conformal-90 with `min_width=2` floor and hard `max_width=5` cap.
+  - The 23 canonical 3-5 year age brackets partitioning `[0, 100]`.
 """
 
 from __future__ import annotations
@@ -82,6 +85,28 @@ def _strict_float(val: Any, name: str) -> float:
     if not math.isfinite(out):
         raise ValueError(f"{name} must be finite, got {val!r}")
     return out
+
+
+def _validate_non_negative_int(val: Any, name: str) -> int:
+    """Validates a non-negative finite integer parameter, strictly rejecting booleans."""
+    if isinstance(val, (bool, np.bool_)):
+        raise ValueError(f"{name} must be a non-negative integer, got {val!r}")
+    if isinstance(val, (int, np.integer)):
+        ival = int(val)
+        if ival < 0:
+            raise ValueError(f"{name} must be a non-negative integer, got {val!r}")
+        return ival
+    if not isinstance(val, (float, np.floating)):
+        raise ValueError(f"{name} must be a non-negative integer, got {val!r}")
+    fval = float(val)
+    if not math.isfinite(fval) or not fval.is_integer() or int(fval) < 0:
+        raise ValueError(f"{name} must be a non-negative integer, got {val!r}")
+    return int(fval)
+
+
+def _exceeds_width(lo: float, hi: float, max_w_f: float) -> bool:
+    """Exact IEEE-754 float64 test for real-number `hi - lo > max_w_f` via Sterbenz's Lemma."""
+    return (hi - lo) > max_w_f or (hi - max_w_f) > lo
 
 
 def _normal_quantile(p: float) -> float:
@@ -174,6 +199,32 @@ def _enforce_min_width(
     return cur_lo, cur_hi
 
 
+def _enforce_max_width(
+    lo: int,
+    hi: int,
+    center: float,
+    max_width: int,
+    bound_lo: int,
+    bound_hi: int,
+) -> Tuple[int, int]:
+    """
+    Shrinks integer interval `[lo, hi]` toward `center` until `hi - lo <= max_width`,
+    strictly preserving `[bound_lo, bound_hi]`.
+    """
+    b_lo = max(0, min(100, int(bound_lo)))
+    b_hi = max(b_lo, min(100, int(bound_hi)))
+    cur_lo = max(b_lo, min(b_hi, int(lo)))
+    cur_hi = max(cur_lo, min(b_hi, int(hi)))
+    cap = max(0, int(max_width))
+
+    while (cur_hi - cur_lo) > cap:
+        if (center - float(cur_lo)) >= (float(cur_hi) - center):
+            cur_lo += 1
+        else:
+            cur_hi -= 1
+    return cur_lo, cur_hi
+
+
 def _interpolate_cdf_quantile(cdf: np.ndarray, q: float) -> float:
     """Linearly interpolates continuous quantile `q in [0, 1]` on a 101-bin age CDF."""
     idx = int(np.searchsorted(cdf, q, side="left"))
@@ -189,14 +240,16 @@ def compute_tight_age_interval(
     expected_age: float,
     probs_101: Optional[np.ndarray],
     conformal_interval: "ConformalInterval",
-    lower_q: float = 0.20,
-    upper_q: float = 0.80,
+    lower_q: float = 0.25,
+    upper_q: float = 0.75,
     min_width: int = 2,
+    max_width: Optional[int] = 5,
 ) -> Tuple[int, int, float, float]:
     """
-    Computes a tight 60% (`[P20, P80]`) continuous-CDF age interval from calibrated
-    101-bin age probabilities, strictly clamped within `conformal_interval` (`[age_lo, age_hi]`)
-    and enforcing a minimum display width (`min_width=2`, bounded by Conformal-90 width).
+    Computes a tight `<=5y` 50% IQR (`[P25, P75]`) continuous-CDF age interval from calibrated
+    101-bin age probabilities, strictly clamped within `conformal_interval` (`[age_lo, age_hi]`),
+    enforcing a minimum display width (`min_width=2`, bounded by Conformal-90 width) and a hard
+    maximum width cap (`max_width=5` by default; pass `None` for uncapped Conformal-90 clamping).
 
     Returns:
         `(lo_int, hi_int, raw_lo_f, raw_hi_f)` where `raw_lo_f`/`raw_hi_f` are continuous
@@ -211,6 +264,13 @@ def compute_tight_age_interval(
     uq = float(upper_q)
     if not (math.isfinite(lq) and math.isfinite(uq) and 0.0 <= lq < uq <= 1.0):
         raise ValueError(f"Invalid quantiles: lower_q={lower_q!r}, upper_q={upper_q!r}")
+
+    min_w = _validate_non_negative_int(min_width, "min_width")
+    max_w: Optional[int] = None
+    if max_width is not None:
+        max_w = _validate_non_negative_int(max_width, "max_width")
+        if max_w < min_w:
+            raise ValueError(f"max_width ({max_w}) must be >= min_width ({min_w})")
 
     c_lo = max(0, min(100, int(conformal_interval.age_lo)))
     c_hi = max(c_lo, min(100, int(conformal_interval.age_hi)))
@@ -247,12 +307,26 @@ def compute_tight_age_interval(
     raw_lo_f = max(float(c_lo), min(float(c_hi), float(raw_lo_f)))
     raw_hi_f = max(raw_lo_f, min(float(c_hi), float(raw_hi_f)))
 
-    # Keep continuous endpoints consistent with min_width so downstream hysteresis deadbands
-    # remain symmetric and flicker-free even on sharp / low-variance distributions.
-    target_w_f = min(float(max(0, int(min_width))), float(c_hi - c_lo))
-    if (raw_hi_f - raw_lo_f) < target_w_f:
-        half_w = 0.5 * target_w_f
-        center = max(float(c_lo), min(float(c_hi), age))
+    # Keep continuous endpoints consistent with [min_width, max_width] so downstream hysteresis
+    # deadbands remain continuous, symmetric, and flicker-free across sharp and wide distributions.
+    target_min_w_f = float(min(min_w, c_hi - c_lo))
+    max_w_f: Optional[float] = float(min(max_w, 100)) if max_w is not None else None
+    center = max(float(c_lo), min(float(c_hi), age))
+
+    if max_w_f is not None and _exceeds_width(raw_lo_f, raw_hi_f, max_w_f):
+        center = max(raw_lo_f, min(raw_hi_f, age))
+        half_w = 0.5 * max_w_f
+        eff_lo = max(raw_lo_f, center - half_w)
+        eff_hi = min(raw_hi_f, center + half_w)
+        if (eff_hi - eff_lo) < max_w_f:
+            if eff_lo == raw_lo_f:
+                eff_hi = min(raw_hi_f, eff_lo + max_w_f)
+            else:
+                eff_lo = max(raw_lo_f, eff_hi - max_w_f)
+        raw_lo_f = max(float(c_lo), min(float(c_hi), eff_lo))
+        raw_hi_f = max(raw_lo_f, min(float(c_hi), eff_hi))
+    elif (raw_hi_f - raw_lo_f) < target_min_w_f:
+        half_w = 0.5 * target_min_w_f
         eff_lo = center - half_w
         eff_hi = center + half_w
         if eff_lo < float(c_lo):
@@ -263,16 +337,37 @@ def compute_tight_age_interval(
             eff_hi = float(c_hi)
         raw_lo_f, raw_hi_f = eff_lo, eff_hi
 
+    # Unified exact float64 ULP overshoot guard covering BOTH cap and min_width-expansion branches
+    # (power-of-2 binade boundaries 2, 4, 8, 16, 32, 64 and sub-ULP subtraction cancellation).
+    if max_w_f is not None and _exceeds_width(raw_lo_f, raw_hi_f, max_w_f):
+        if (center - raw_lo_f) >= (raw_hi_f - center):
+            raw_lo_f = max(float(c_lo), min(raw_hi_f, raw_hi_f - max_w_f))
+            while _exceeds_width(raw_lo_f, raw_hi_f, max_w_f):
+                raw_lo_f = math.nextafter(raw_lo_f, raw_hi_f)
+        else:
+            raw_hi_f = min(float(c_hi), max(raw_lo_f, raw_lo_f + max_w_f))
+            while _exceeds_width(raw_lo_f, raw_hi_f, max_w_f):
+                raw_hi_f = math.nextafter(raw_hi_f, raw_lo_f)
+
     lo_int = max(c_lo, min(c_hi, _round_half_up_int(raw_lo_f)))
     hi_int = max(lo_int, min(c_hi, _round_half_up_int(raw_hi_f)))
     lo_int, hi_int = _enforce_min_width(
         lo_int,
         hi_int,
         center=age,
-        min_width=min_width,
+        min_width=min_w,
         bound_lo=c_lo,
         bound_hi=c_hi,
     )
+    if max_w is not None:
+        lo_int, hi_int = _enforce_max_width(
+            lo_int,
+            hi_int,
+            center=0.5 * (raw_lo_f + raw_hi_f),
+            max_width=max_w,
+            bound_lo=c_lo,
+            bound_hi=c_hi,
+        )
     return lo_int, hi_int, raw_lo_f, raw_hi_f
 
 

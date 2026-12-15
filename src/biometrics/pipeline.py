@@ -36,7 +36,7 @@ from .tracker import ByteTracker, TargetLocker, TrackDetection
 from .types import VALID_AGE_DISPLAY_MODES, BiometricEstimate, BoundingBox, TrackedFace
 
 _AGE_MODE_HUD_NAMES: Dict[str, str] = {
-    "tight": "Tight 60%",
+    "tight": "Tight <=5y",
     "bracket": "Bracket 23",
     "conformal90": "Conformal 90%",
 }

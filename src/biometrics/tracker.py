@@ -5,9 +5,10 @@ Multi-Face ByteTracker (128-D Re-ID) & Range-Only Temporal TargetLocker
   1. Exact Hungarian linear sum assignment (`linear_sum_assignment_np`).
   2. Two-tier ByteTrack with Joseph-stabilized constant-velocity Kalman box filter
      and 128-D Re-ID cosine appearance matching & occlusion recovery.
-  3. `TargetLocker` temporal EMA smoothing for rock-solid **range-only** Conformal-90
-     age display (`22-34y | Female 99%`) with boundary deadband hysteresis and
-     calibration-preserving unit-gain EMA gender log-odds smoothing.
+  3. `TargetLocker` temporal EMA smoothing for rock-solid **range-only** age display
+     (default `Tight <=5y` `[P25, P75]` IQR, e.g. `25-30y | Female 99%`, plus `23-Bracket`
+     and `Conformal-90`) with boundary deadband hysteresis and calibration-preserving
+     unit-gain EMA gender log-odds smoothing.
 """
 
 from __future__ import annotations
@@ -23,8 +24,10 @@ from .conformal import (
     FINE_AGE_INTERVALS,
     ConformalAgeCalibrator,
     ConformalInterval,
+    _enforce_max_width,
     _enforce_min_width,
     _round_half_up_int,
+    _validate_non_negative_int,
     compute_tight_age_interval,
     decode_age_bracket_23,
 )
@@ -588,8 +591,9 @@ class TargetLocker:
     (`25-30y | Female 99%`) across live video frames:
       - Geometric-only quality weighting (`pose` + `det_score`, zero brightness/color bias)
         scaling unit-gain EMA smoothing on age, aleatoric std, and calibrated gender log-odds.
-      - Independent boundary hysteresis across ALL 3 age modes (`tight` 60% [P20, P80],
-        `conformal90`, and 23 fixed `bracket`s) with post-latch `min_width` & Conformal-90 clamping.
+      - Independent boundary hysteresis across ALL 3 age modes (`tight` <=5y [P25, P75] IQR,
+        `conformal90`, and 23 fixed `bracket`s) with post-latch `[min_width, max_width]`
+        and Conformal-90 clamping.
       - Dual gender anti-jitter: discrete label hysteresis (`±0.35` logit) + HUD percentage
         deadband (`±3%`), preserving raw calibrated `female_probability` & `gender_confidence`.
     """
@@ -608,6 +612,7 @@ class TargetLocker:
         gender_hysteresis_logit: float = 0.35,
         gender_pct_hysteresis: float = 3.0,
         tight_min_width: int = 2,
+        tight_max_width: Optional[int] = 5,
         age_display_mode: str = "tight",
         gender_decay: Optional[float] = None,
     ) -> None:
@@ -634,17 +639,15 @@ class TargetLocker:
         raw_gender_hyst = float(gender_hysteresis_logit)
         raw_pct_hyst = float(gender_pct_hysteresis)
         raw_lock = float(lock_frames)
-        raw_min_w = float(tight_min_width)
 
         if isinstance(lock_frames, bool) or not math.isfinite(raw_lock) or not raw_lock.is_integer():
             raise ValueError(f"lock_frames must be a finite integer; got {lock_frames!r}")
-        if (
-            isinstance(tight_min_width, bool)
-            or not math.isfinite(raw_min_w)
-            or not raw_min_w.is_integer()
-            or int(raw_min_w) < 0
-        ):
-            raise ValueError(f"tight_min_width must be a non-negative integer; got {tight_min_width!r}")
+        min_w = _validate_non_negative_int(tight_min_width, "tight_min_width")
+        max_w: Optional[int] = None
+        if tight_max_width is not None:
+            max_w = _validate_non_negative_int(tight_max_width, "tight_max_width")
+            if max_w < min_w:
+                raise ValueError(f"tight_max_width ({max_w}) must be >= tight_min_width ({min_w})")
         if not (
             math.isfinite(raw_age_alpha)
             and math.isfinite(raw_std_alpha)
@@ -675,7 +678,8 @@ class TargetLocker:
         self.bracket_hysteresis_years = float(max(0.0, raw_bracket_hyst))
         self.gender_hysteresis_logit = float(max(0.0, raw_gender_hyst))
         self.gender_pct_hysteresis = float(max(0.0, raw_pct_hyst))
-        self.tight_min_width = int(raw_min_w)
+        self.tight_min_width = min_w
+        self.tight_max_width = max_w
         self.age_display_mode = mode_norm
         self.lock_frames = int(max(1, int(raw_lock)))
         self._states: Dict[int, _LockerTrackState] = {}
@@ -799,6 +803,7 @@ class TargetLocker:
                 probs_101=clean_probs,
                 conformal_interval=conf_iv,
                 min_width=self.tight_min_width,
+                max_width=self.tight_max_width,
             )
             bracket_name, bracket_idx, bracket_conf, probs_23 = decode_age_bracket_23(
                 expected_age=age_clamped,
@@ -890,7 +895,7 @@ class TargetLocker:
                 if state.range_hi < state.range_lo:
                     state.range_lo, state.range_hi = conf_iv.age_lo, conf_iv.age_hi
 
-                # 2. Tight 60% ([P20, P80]) boundary deadband hysteresis + post-latch clamping & min_width
+                # 2. Tight <=5y ([P25, P75] IQR) boundary deadband hysteresis + post-latch clamping & width bounds
                 c_lo, c_hi = state.range_lo, state.range_hi
                 latched_conf_iv = ConformalInterval(
                     age_lo=c_lo,
@@ -905,6 +910,7 @@ class TargetLocker:
                     probs_101=state.last_probs_101,
                     conformal_interval=latched_conf_iv,
                     min_width=self.tight_min_width,
+                    max_width=self.tight_max_width,
                 )
                 t_lo, t_hi = state.tight_lo, state.tight_hi
                 if abs(raw_t_lo - float(t_lo)) >= (0.5 + self.range_hysteresis_years):
@@ -923,6 +929,15 @@ class TargetLocker:
                     bound_lo=c_lo,
                     bound_hi=c_hi,
                 )
+                if self.tight_max_width is not None:
+                    t_lo, t_hi = _enforce_max_width(
+                        t_lo,
+                        t_hi,
+                        center=0.5 * (raw_t_lo + raw_t_hi),
+                        max_width=self.tight_max_width,
+                        bound_lo=c_lo,
+                        bound_hi=c_hi,
+                    )
                 state.tight_lo = t_lo
                 state.tight_hi = t_hi
 

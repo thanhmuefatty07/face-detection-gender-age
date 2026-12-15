@@ -27,7 +27,12 @@ import run_client
 from src.biometrics import cli as biometrics_cli
 from src.biometrics.conformal import ConformalAgeCalibrator
 from src.biometrics.geometry import ARCFACE_CANONICAL_224
-from src.biometrics.pipeline import AsyncBiometricPipeline, BiometricPipeline, draw_range_hud
+from src.biometrics.pipeline import (
+    _AGE_MODE_HUD_NAMES,
+    AsyncBiometricPipeline,
+    BiometricPipeline,
+    draw_range_hud,
+)
 from src.biometrics.tracker import (
     ByteTracker,
     STrack,
@@ -370,7 +375,11 @@ def test_cli_unreadable_image_and_json_schema(tmp_path: Path, monkeypatch, capsy
     monkeypatch.setattr(
         biometrics_cli,
         "BiometricPipeline",
-        lambda **kwargs: BiometricPipeline(detector=_FakeDetector(), estimator=_FakeEstimator()),  # type: ignore[arg-type]
+        lambda **kwargs: BiometricPipeline(
+            detector=_FakeDetector(),
+            estimator=_FakeEstimator(),
+            age_mode=kwargs.get("age_mode", "tight"),
+        ),  # type: ignore[arg-type]
     )
 
     # 1. Missing file -> non-zero exit
@@ -527,12 +536,20 @@ def test_cli_video_unicode_and_run_client_error_paths(tmp_path: Path, monkeypatc
     monkeypatch.setattr(
         biometrics_cli,
         "BiometricPipeline",
-        lambda **kwargs: BiometricPipeline(detector=_FakeDetector(), estimator=_FakeEstimator()),  # type: ignore[arg-type]
+        lambda **kwargs: BiometricPipeline(
+            detector=_FakeDetector(),
+            estimator=_FakeEstimator(),
+            age_mode=kwargs.get("age_mode", "tight"),
+        ),  # type: ignore[arg-type]
     )
     monkeypatch.setattr(
         run_client,
         "BiometricPipeline",
-        lambda **kwargs: BiometricPipeline(detector=_FakeDetector(), estimator=_FakeEstimator()),  # type: ignore[arg-type]
+        lambda **kwargs: BiometricPipeline(
+            detector=_FakeDetector(),
+            estimator=_FakeEstimator(),
+            age_mode=kwargs.get("age_mode", "tight"),
+        ),  # type: ignore[arg-type]
     )
 
     # 1. Unicode / Vietnamese image path round-trip via CLI
@@ -1033,7 +1050,11 @@ def test_run_client_mirror_policy_ssrf_guards_and_fail_fast(tmp_path: Path, monk
     monkeypatch.setattr(
         run_client,
         "BiometricPipeline",
-        lambda **kwargs: BiometricPipeline(detector=_FakeDetector(), estimator=_FakeEstimator()),  # type: ignore[arg-type]
+        lambda **kwargs: BiometricPipeline(
+            detector=_FakeDetector(),
+            estimator=_FakeEstimator(),
+            age_mode=kwargs.get("age_mode", "tight"),
+        ),  # type: ignore[arg-type]
     )
     monkeypatch.setattr(run_client, "AsyncBiometricPipeline", _ErrorAsyncRunner)
     monkeypatch.setattr(run_client.cv2, "namedWindow", lambda *a, **kw: None)
@@ -1064,3 +1085,179 @@ def test_run_client_mirror_policy_ssrf_guards_and_fail_fast(tmp_path: Path, monk
     rc_late = run_client.main(["--source", "0", "--max-frames", "1"])
     assert rc_late == 1
     assert "final-frame-worker-crash" in capsys.readouterr().err
+
+
+def _make_gaussian_estimate(
+    age: float,
+    prob_std: float,
+    aleatoric_std: float = 3.5,
+    gender_logit: float = 3.0,
+    reid_seed: int = 1,
+) -> BiometricEstimate:
+    est = _make_estimate(age=age, std=aleatoric_std, gender_logit=gender_logit, reid_seed=reid_seed)
+    bins = np.arange(101, dtype=np.float64)
+    g = np.exp(-0.5 * ((bins - age) / max(0.25, prob_std)) ** 2)
+    est.age_probs_101 = (g / g.sum()).astype(np.float32)
+    return est
+
+
+def test_target_locker_tight_max_width_5_transition_mixture_and_post_latch_hysteresis() -> None:
+    assert _AGE_MODE_HUD_NAMES["tight"] == "Tight <=5y"
+
+    # 1. Rapid age transition (22 -> 38): EMA blends probs_101 into a wide bimodal mixture,
+    #    yet age_range_tight MUST remain strictly <= 5y and inside Conformal-90 on EVERY frame!
+    locker = TargetLocker(lock_frames=4, age_ema_alpha=0.18, range_hysteresis_years=0.85)
+    for _ in range(8):
+        s, _, _ = locker.update(1, _make_gaussian_estimate(age=22.0, prob_std=3.0, aleatoric_std=3.5))
+        assert s.age_range_tight is not None
+        assert 2 <= (s.age_range_tight[1] - s.age_range_tight[0]) <= 5
+        assert s.age_range_90[0] <= s.age_range_tight[0] <= s.age_range_tight[1] <= s.age_range_90[1]
+
+    for _ in range(30):
+        s, _, _ = locker.update(1, _make_gaussian_estimate(age=38.0, prob_std=3.0, aleatoric_std=4.5))
+        assert s.age_range_tight is not None
+        assert 2 <= (s.age_range_tight[1] - s.age_range_tight[0]) <= 5
+        assert s.age_range_90[0] <= s.age_range_tight[0] <= s.age_range_tight[1] <= s.age_range_90[1]
+    assert s.age_range_tight[0] >= 34 and s.age_range_tight[1] <= 42
+
+    # 2. Post-latch asymmetric hysteresis skew (upward AND downward):
+    #    When one endpoint crosses deadband BEFORE the other (e.g. sharp (25, 29) -> blurry (26, 31)
+    #    where raw_t_lo=26.0 stays inside 1.35 deadband of 25 while raw_t_hi=31.0 jumps to 31),
+    #    post-latch _enforce_max_width MUST prevent width from ever exceeding 5y!
+    skew_locker = TargetLocker(
+        age_ema_alpha=1.0,
+        std_ema_alpha=1.0,
+        range_hysteresis_years=0.85,
+        tight_min_width=2,
+        tight_max_width=5,
+    )
+    # Upward asymmetric skew: sharp (25, 29) -> blurry age=28.5 (cand=(26, 31); without cap -> (25, 31) = 6y!)
+    s_up0, _, _ = skew_locker.update(20, _make_gaussian_estimate(age=27.0, prob_std=2.5, aleatoric_std=6.0))
+    assert s_up0.age_range_tight == (25, 29)
+    s_up1, _, _ = skew_locker.update(20, _make_gaussian_estimate(age=28.5, prob_std=8.0, aleatoric_std=6.0))
+    assert s_up1.age_range_tight == (26, 31)
+    assert (s_up1.age_range_tight[1] - s_up1.age_range_tight[0]) == 5
+
+    # Downward asymmetric skew: sharp (25, 29) -> blurry age=25.5 (cand=(23, 28); without cap -> (23, 29) = 6y!)
+    s_dn0, _, _ = skew_locker.update(21, _make_gaussian_estimate(age=27.0, prob_std=2.5, aleatoric_std=6.0))
+    assert s_dn0.age_range_tight == (25, 29)
+    s_dn1, _, _ = skew_locker.update(21, _make_gaussian_estimate(age=25.5, prob_std=8.0, aleatoric_std=6.0))
+    assert s_dn1.age_range_tight == (23, 28)
+    assert (s_dn1.age_range_tight[1] - s_dn1.age_range_tight[0]) == 5
+
+    # Extreme upward skew from width-2 (27, 29) -> blurry age=30.8 (raw_t_lo=28.3 < 27+1.35, raw_t_hi=33.3 -> 33!)
+    s_ex0, _, _ = skew_locker.update(22, _make_gaussian_estimate(age=28.0, prob_std=0.5, aleatoric_std=6.0))
+    assert s_ex0.age_range_tight == (27, 29)
+    s_ex1, _, _ = skew_locker.update(22, _make_gaussian_estimate(age=30.8, prob_std=8.0, aleatoric_std=6.0))
+    assert s_ex1.age_range_tight == (28, 33)
+
+    # Start latched at a 5y window around 27.5 -> (25, 30) and sweep fine increments both ways
+    s0, _, _ = skew_locker.update(2, _make_gaussian_estimate(age=27.5, prob_std=8.0, aleatoric_std=6.0))
+    assert s0.age_range_tight == (25, 30)
+
+    # Slowly step upward in fine 0.15y increments so one endpoint hits deadband ahead of the other
+    for step in range(1, 35):
+        target_age = 27.5 + step * 0.15
+        sk, _, _ = skew_locker.update(2, _make_gaussian_estimate(age=target_age, prob_std=8.0, aleatoric_std=6.0))
+        assert sk.age_range_tight is not None
+        assert (sk.age_range_tight[1] - sk.age_range_tight[0]) <= 5
+        assert sk.age_range_90[0] <= sk.age_range_tight[0] <= sk.age_range_tight[1] <= sk.age_range_90[1]
+
+    # Step downward symmetrically
+    for step in range(1, 35):
+        target_age = 32.6 - step * 0.15
+        sk, _, _ = skew_locker.update(2, _make_gaussian_estimate(age=target_age, prob_std=8.0, aleatoric_std=6.0))
+        assert sk.age_range_tight is not None
+        assert (sk.age_range_tight[1] - sk.age_range_tight[0]) <= 5
+        assert sk.age_range_90[0] <= sk.age_range_tight[0] <= sk.age_range_tight[1] <= sk.age_range_90[1]
+
+    # Small +/-0.45y jitter around latched center must NOT flicker
+    anchor_age = 28.0
+    s_anchor, _, _ = skew_locker.update(3, _make_gaussian_estimate(age=anchor_age, prob_std=8.0, aleatoric_std=6.0))
+    assert s_anchor.age_range_tight is not None and (s_anchor.age_range_tight[1] - s_anchor.age_range_tight[0]) == 5
+    jitter_seen = {s_anchor.age_range_tight}
+    for delta in (0.4, -0.4, 0.35, -0.35, 0.45, -0.45):
+        sj, _, _ = skew_locker.update(3, _make_gaussian_estimate(age=anchor_age + delta, prob_std=8.0, aleatoric_std=6.0))
+        assert sj.age_range_tight is not None
+        jitter_seen.add(sj.age_range_tight)
+    assert len(jitter_seen) == 1
+
+    # 3. Uniform high-entropy OOD stream: Tight <=5y stays <= 5y while Conformal-90 stays wide & untouched
+    uniform_est = _make_estimate(age=45.0, std=10.0, gender_logit=3.0)
+    uniform_est.age_probs_101 = np.full(101, 1.0 / 101.0, dtype=np.float32)
+    for _ in range(5):
+        s_ood, _, _ = locker.update(4, uniform_est)
+        assert s_ood.age_range_tight is not None
+        assert (s_ood.age_range_tight[1] - s_ood.age_range_tight[0]) == 5
+        assert (s_ood.age_range_90[1] - s_ood.age_range_90[0]) > 20
+        assert s_ood.age_bracket_23 == "41-45"
+
+    # 3b. Conformal-90 band boundary oscillations (17.95 <-> 18.05 and 39.95 <-> 40.05 where q_90 jumps)
+    #     must stay flicker-free and strictly <= 5y inside Conformal-90
+    for track_idx, boundary_age in ((5, 18.0), (6, 40.0)):
+        band_locker = TargetLocker(age_ema_alpha=1.0, std_ema_alpha=1.0, range_hysteresis_years=0.85)
+        seen_tights = []
+        for step in range(12):
+            a_osc = boundary_age + (0.05 if step % 2 == 0 else -0.05)
+            s_osc, _, _ = band_locker.update(
+                track_idx,
+                _make_gaussian_estimate(age=a_osc, prob_std=5.0, aleatoric_std=1.5),
+            )
+            assert s_osc.age_range_tight is not None
+            assert (s_osc.age_range_tight[1] - s_osc.age_range_tight[0]) <= 5
+            assert s_osc.age_range_90[0] <= s_osc.age_range_tight[0] <= s_osc.age_range_tight[1] <= s_osc.age_range_90[1]
+            seen_tights.append(s_osc.age_range_tight)
+        assert len(set(seen_tights[2:])) == 1
+
+    # 4. Constructor validation for tight_max_width
+    for bad_kwargs in (
+        {"tight_max_width": -1},
+        {"tight_max_width": True},
+        {"tight_max_width": np.bool_(True)},
+        {"tight_max_width": float("nan")},
+        {"tight_max_width": float("inf")},
+        {"tight_max_width": 3.5},
+        {"tight_min_width": 6},  # exceeds default tight_max_width=5
+        {"tight_min_width": 4, "tight_max_width": 3},
+    ):
+        with pytest.raises(ValueError):
+            TargetLocker(**bad_kwargs)  # type: ignore[arg-type]
+
+    uncapped_locker = TargetLocker(tight_max_width=None)
+    assert uncapped_locker.tight_max_width is None
+
+
+def test_cli_write_image_bgr_is_atomic_and_cleans_temp_on_failure(tmp_path: Path, monkeypatch) -> None:
+    img = np.full((64, 64, 3), 128, dtype=np.uint8)
+    dest = tmp_path / "atomic_out.png"
+
+    # 1. Successful atomic write leaves zero sibling .tmp.* artifacts
+    biometrics_cli._write_image_bgr(dest, img)
+    assert dest.is_file() and dest.stat().st_size > 0
+    assert [p.name for p in tmp_path.iterdir()] == ["atomic_out.png"]
+
+    # 1b. Valid long filename (bounded sibling temp prefix avoids ENAMETOOLONG / MAX_PATH)
+    long_dest = tmp_path / ("a" * 160 + ".png")
+    biometrics_cli._write_image_bgr(long_dest, img)
+    assert long_dest.is_file() and long_dest.stat().st_size > 0
+    long_dest.unlink()
+
+    # 1c. Unsupported image extension raises OSError cleanly without creating destination or temp files
+    bad_ext = tmp_path / "unsupported.xyz"
+    with pytest.raises(OSError, match="Failed to encode"):
+        biometrics_cli._write_image_bgr(bad_ext, img)
+    assert not bad_ext.exists()
+    assert [p.name for p in tmp_path.iterdir()] == ["atomic_out.png"]
+
+    # 2. Failed os.replace cleans up temp file AND preserves previous destination bytes intact
+    original_bytes = dest.read_bytes()
+
+    def _boom_replace(_src, _dst):
+        raise OSError("simulated-replace-failure")
+
+    monkeypatch.setattr(biometrics_cli.os, "replace", _boom_replace)
+    with pytest.raises(OSError, match="simulated-replace-failure"):
+        biometrics_cli._write_image_bgr(dest, np.zeros((64, 64, 3), dtype=np.uint8))
+
+    assert dest.read_bytes() == original_bytes
+    assert [p.name for p in tmp_path.iterdir()] == ["atomic_out.png"]

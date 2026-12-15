@@ -16,6 +16,7 @@ import json
 import math
 import os
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -116,16 +117,40 @@ def _assert_safe_output_path(output_path: Path, is_dir_output: bool = False) -> 
 
 
 def _write_image_bgr(output_path: Path, image_bgr: np.ndarray) -> None:
-    """Writes an annotated image robustly, rejecting symlinks/junctions and supporting Unicode paths."""
+    """Writes an annotated image atomically via a sibling temp file, rejecting symlinks/junctions and supporting Unicode paths."""
     _assert_safe_output_path(output_path, is_dir_output=False)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    if is_symlink_or_junction(output_path) or is_symlink_or_junction(output_path.parent):
-        raise OSError(f"Refusing to write image through symlink or junction: {output_path}")
+    _assert_safe_output_path(output_path, is_dir_output=False)
     ext = output_path.suffix or ".png"
-    ok, encoded = cv2.imencode(ext, image_bgr)
+    try:
+        ok, encoded = cv2.imencode(ext, image_bgr)
+    except cv2.error as exc:
+        raise OSError(f"Failed to encode annotated image ({ext}) for: {output_path}") from exc
     if not ok:
         raise OSError(f"Failed to encode annotated image ({ext}) for: {output_path}")
-    output_path.write_bytes(encoded.tobytes())
+    payload = encoded.tobytes()
+    # Keep temp filename short so valid long output names (near 255-char FS limit) never hit ENAMETOOLONG
+    safe_prefix = f".{output_path.stem[:48] or 'img'}.tmp."
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            prefix=safe_prefix,
+            dir=str(output_path.parent),
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(payload)
+            handle.flush()
+        _assert_safe_output_path(output_path, is_dir_output=False)
+        os.replace(tmp_path, output_path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _fourcc_for_video_path(output_path: Path) -> int:
@@ -286,7 +311,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--age-mode",
         choices=list(VALID_AGE_DISPLAY_MODES),
         default="tight",
-        help="Age interval display mode: 'tight' (60%% [P20,P80], default), 'bracket' (23 groups), or 'conformal90'.",
+        help="Age interval display mode: 'tight' (<=5y [P25,P75] IQR, default), 'bracket' (23 groups), or 'conformal90'.",
     )
     tta_group = parser.add_mutually_exclusive_group()
     tta_group.add_argument("--flip-tta", action="store_true", dest="flip_tta", help="Enable horizontal Flip-TTA.")

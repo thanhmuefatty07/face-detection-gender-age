@@ -240,7 +240,9 @@ def _make_dir_link_or_patch(tmp_path: Path, link_path: Path, target_dir: Path, m
         link_path.mkdir(parents=True, exist_ok=True)
 
 
-def test_ancestor_symlink_junction_bypass_a_and_b_and_nul_root_blocked(tmp_path: Path, monkeypatch) -> None:
+def test_ancestor_symlink_junction_bypass_a_and_b_and_nul_root_blocked(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
     real_base = tmp_path / "real_base"
     real_sub = real_base / "sub"
     real_sub.mkdir(parents=True)
@@ -266,6 +268,12 @@ def test_ancestor_symlink_junction_bypass_a_and_b_and_nul_root_blocked(tmp_path:
     # fetch_models._ensure_safe_models_dir also rejects symlink/junction ancestors
     with pytest.raises(ModelIntegrityError, match="Symlink|junction"):
         fetch_models._ensure_safe_models_dir(nested_sub)
+
+    # fetch_models.fetch_artifacts catches ModelIntegrityError cleanly in BOTH verify_only and fetch modes
+    assert fetch_models.fetch_artifacts(["scrfd_10g"], models_dir=nested_sub, verify_only=True) == 1
+    assert "[FAIL]" in capsys.readouterr().err
+    assert fetch_models.fetch_artifacts(["scrfd_10g"], models_dir=nested_sub, verify_only=False) == 1
+    assert "[FAIL]" in capsys.readouterr().err
 
     # NUL byte in allowed_root raises ModelIntegrityError (never raw ValueError)
     with pytest.raises(ModelIntegrityError, match="NUL"):
@@ -339,7 +347,8 @@ def test_fetch_models_private_ip_redirect_and_content_length_fast_fail(tmp_path:
         "https://192.168.1.50/model.onnx",
         "https://localhost/model.onnx",
         "https://user:pass@93.184.216.34/model.onnx",
-        "https://2002:7f00:0001::1/model.onnx",
+        "https://[64:ff9b::7f00:1]/model.onnx",
+        "https://[64:ff9b:1::a00:1]/model.onnx",
     ):
         with pytest.raises(ModelIntegrityError, match="Refusing redirect"):
             handler.redirect_request(req, None, 302, "Found", {}, ssrf_target)
@@ -396,6 +405,38 @@ def test_fetch_models_private_ip_redirect_and_content_length_fast_fail(tmp_path:
     with pytest.raises(ModelIntegrityError, match="Content-Length mismatch"):
         fetch_models._download_https_verified(spec, dest)
     assert read_called["flag"] is False
+    assert not dest.exists()
+
+    # 2b. Pre-open _validate_https_target_url blocks DNS rebinding AND embedded creds BEFORE opener.open()
+    open_called = {"flag": False}
+
+    class _FailIfOpenedOpener:
+        def open(self, _req, timeout=120):
+            open_called["flag"] = True
+            raise AssertionError("opener.open() must not be called when pre-open URL validation rejects target")
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *args: _FailIfOpenedOpener())
+    monkeypatch.setattr(
+        fetch_models.socket,
+        "getaddrinfo",
+        lambda host, port, type=0: [(2, 1, 6, "", ("127.0.0.1", 443))],
+    )
+    with pytest.raises(ModelIntegrityError, match="Refusing redirect host"):
+        fetch_models._download_https_verified(spec, dest)
+    assert open_called["flag"] is False
+    assert not dest.exists()
+
+    creds_spec = ModelArtifactSpec(
+        key="test_creds",
+        filename="test_art.onnx",
+        size_bytes=1024,
+        sha256="0" * 64,
+        source_type="https",
+        url="https://user:pass@huggingface.co/immich-app/buffalo_l/resolve/abc/model.onnx",
+    )
+    with pytest.raises(ModelIntegrityError, match="embedded credentials"):
+        fetch_models._download_https_verified(creds_spec, dest)
+    assert open_called["flag"] is False
     assert not dest.exists()
 
     # 3. Kaggle downloader passes timeout=600 and stages strictly inside stage_dir

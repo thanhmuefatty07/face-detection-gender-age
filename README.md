@@ -3,15 +3,15 @@
 Ultra-clean, **100% Torch-free** face detection, exact `REF_224` 5-point similarity alignment, calibrated **Conformal-90 age-range** estimation, gender classification, and 128-D Re-ID multi-face tracking powered by:
 
 - **Face Detector**: InsightFace **`SCRFD-10G`** (`models/scrfd_10g.onnx`, `4.23M` params, `82.80%` WIDERFace Hard AP) running natively on **ONNX Runtime** or **OpenVINO CPU (`f32`)** with fixed `640×640` aspect-preserving letterboxing, shape-keyed 9-head decoding, vectorized NumPy NMS, and strict fail-closed `[]` behavior (zero `insightface` dependency, zero ghost detections).
-- **Biometric Estimator**: **`CHRONOS-HybridNet V2 Flagship (p4)`** (`models/chronos_v2_flagship.onnx`, `96.71M` params, opset-17, baked `chronological` provenance + Stage-3 calibration `T_age=0.91598`, `T_gender=1.05945`, `gender_bias=+0.25`) paired with **Tight 60% (`[P20, P80]`)** CDF intervals clamped inside **1D `pred_age`-band Mondrian Conformal-90** (`std_floor=0.25`, zero std inflation).
-- **Range-Only Calibrated HUD**: Visual overlays display calibrated age ranges only (default Tight 60%, e.g. `25-30y | Female 99%`, switchable live via `[A]` to `Bracket 23` or `Conformal 90%`) stabilized with `ByteTracker` (Tier-2 IoU + 128-D Re-ID) + `OneEuroLandmarkFilter` + dual Age/Sex anti-jitter `TargetLocker`, while `--json` exposes full structured fields (`age_range_tight`, `age_range_90`, `age_bracket_23`, `age_display_mode`, `gender`, `gender_confidence`, `age_expected`).
+- **Biometric Estimator**: **`CHRONOS-HybridNet V2 Flagship (p4)`** (`models/chronos_v2_flagship.onnx`, `96.71M` params, opset-17, baked `chronological` provenance + Stage-3 calibration `T_age=0.91598`, `T_gender=1.05945`, `gender_bias=+0.25`) paired with **Tight `<=5y` (`[P25, P75]` IQR, hard-capped at `5` years)** CDF intervals clamped inside **1D `pred_age`-band Mondrian Conformal-90** (`std_floor=0.25`, zero std inflation).
+- **Range-Only Calibrated HUD**: Visual overlays display calibrated age ranges only (default `Tight <=5y`, e.g. `25-30y | Female 99%`, switchable live via `[A]` to `Bracket 23` or `Conformal 90%`) stabilized with `ByteTracker` (Tier-2 IoU + 128-D Re-ID) + `OneEuroLandmarkFilter` + dual Age/Sex anti-jitter `TargetLocker`, while `--json` exposes full structured fields (`age_range_tight`, `age_range_90`, `age_bracket_23`, `age_display_mode`, `gender`, `gender_confidence`, `age_expected`).
 
 ```mermaid
 flowchart LR
     IN["Webcam / Image / Video"] --> DET["SCRFD-10G (640x640 Letterbox)\nCoreML / OpenVINO f32 / ORT | Fail-Closed"]
     DET --> ALN["Exact REF_224 Aligner\nUnweighted Umeyama 5-pt\nINTER_LANCZOS4 | RGB [-1,1]"]
     ALN --> EST["Flagship V2 ONNX (96.71M)\nOpenVINO CPU f32 (x86) / ORT CPU 6T (M-series)\nOptional Flip-TTA | Baked Cal + 128-D Re-ID"]
-    EST --> TRK["ByteTracker (Tier-2 IoU + 128-D Re-ID)\n+ OneEuroLandmarkFilter\n+ Tight 60% / Conformal-90 + TargetLocker"]
+    EST --> TRK["ByteTracker (Tier-2 IoU + 128-D Re-ID)\n+ OneEuroLandmarkFilter\n+ Tight <=5y / Conformal-90 + TargetLocker"]
     TRK --> OUT["Range-Only HUD & CLI JSON\n25-30y | Female 99%"]
 ```
 
@@ -39,7 +39,7 @@ face-detection-gender-age/
 │   ├── types.py                      # Dataclasses: BoundingBox, FaceDetection, BiometricEstimate, TrackedFace
 │   ├── geometry.py                   # Exact unweighted Umeyama -> ARCFACE_CANONICAL_224, head pose, One-Euro
 │   ├── scrfd.py                      # Native SCRFD-10G (640x640 letterbox, shape-keyed decoder, vectorized NMS)
-│   ├── conformal.py                  # Tight 60% [P20,P80] + 1D pred_age Mondrian Conformal-90 + 23 brackets
+│   ├── conformal.py                  # Tight <=5y [P25,P75] IQR + 1D pred_age Mondrian Conformal-90 + 23 brackets
 │   ├── estimator.py                  # Torch-free Flagship V2 engine (OpenVINO CPU f32 & ORT CPU + Flip-TTA)
 │   ├── tracker.py                    # Pure-NumPy ByteTracker (Tier-2 + 128-D Re-ID) + anti-jitter TargetLocker
 │   └── pipeline.py                   # Unified synchronous & async pipeline + range-only HUD renderer
@@ -94,7 +94,7 @@ python fetch_models.py --verify-only
 ### Single Image / Folder / Video CLI
 
 ```bash
-# Range-only summary on a single image (default age mode: tight 60% [P20, P80])
+# Range-only summary on a single image (default age mode: tight <=5y [P25, P75] IQR)
 python -m src.biometrics.cli path/to/portrait.jpg
 
 # Switch age range display mode (`tight`, `bracket`, or `conformal90`)
@@ -112,7 +112,7 @@ python -m src.biometrics.cli path/to/clip.mp4 --output annotated.mp4
 ### Real-Time Webcam / Video HUD
 
 ```bash
-# Direct Python launch (auto-mirrors live webcams, Tight 60% age range by default)
+# Direct Python launch (auto-mirrors live webcams, Tight <=5y age range by default)
 python run_client.py --source 0 --show-fps
 
 # Customize age mode, mirror override, runtime backend, or Flip-TTA
@@ -129,7 +129,7 @@ run.bat          # Windows
 ```
 
 HUD controls:
-- **`[A]`**: Cycle age display mode live (`Tight 60%` -> `Bracket 23` -> `Conformal 90%`) without resetting locks
+- **`[A]`**: Cycle age display mode live (`Tight <=5y` -> `Bracket 23` -> `Conformal 90%`) without resetting locks
 - **`[M]`**: Toggle horizontal webcam mirror (resets tracker cleanly)
 - **`[R]`**: Reset tracker & `TargetLocker` state
 - **`[Q]` / `[ESC]`**: Quit

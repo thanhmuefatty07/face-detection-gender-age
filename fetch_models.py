@@ -164,6 +164,7 @@ def _download_https_verified(spec: ModelArtifactSpec, dest: Path) -> None:
     parsed = urllib.parse.urlparse(spec.url)
     if parsed.scheme != "https" or (parsed.hostname or "").lower() not in ALLOWED_HTTPS_HOSTS:
         raise ModelIntegrityError(f"Refusing download from unpinned URL: {spec.url!r}")
+    _validate_https_target_url(spec.url)
 
     opener = urllib.request.build_opener(_HttpsOnlyRedirectHandler())
     tmp_path: Optional[Path] = None
@@ -364,7 +365,11 @@ def fetch_artifacts(
     force: bool = False,
     kaggle_config_dir: Optional[Path] = None,
 ) -> int:
-    safe_root = _ensure_safe_models_dir(models_dir, create=not verify_only)
+    try:
+        safe_root = _ensure_safe_models_dir(models_dir, create=not verify_only)
+    except (ModelIntegrityError, OSError) as exc:
+        print(f"[FAIL]    models-dir: {exc}", file=sys.stderr)
+        return 1
     failures = 0
 
     for key in keys:

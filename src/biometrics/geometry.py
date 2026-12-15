@@ -90,9 +90,6 @@ def normalize_bgr_uint8(image: np.ndarray) -> np.ndarray:
     raise ValueError(f"Expected 2D or 3D image array, got shape {image.shape}")
 
 
-_normalize_bgr_uint8 = normalize_bgr_uint8
-
-
 def umeyama_similarity_transform(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
     """
     Computes the closed-form unweighted 2D similarity transform matrix `M` (2, 3) float32
