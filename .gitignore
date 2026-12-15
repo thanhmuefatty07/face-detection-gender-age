@@ -1,31 +1,41 @@
-# Models (Track canonical Student & YuNet weights; ignore scratch checkpoints)
-models/*.pt
+# Production Model Binaries & Runtime Caches (fetched via fetch_models.py & SHA-256 verified)
 models/*.onnx
+models/*.json
+models/*.sha256
+models/*.pt
 models/*.pth
+models/*.tmp
 models/.ov_cache/
-!models/convnextv2_tiny_biometrics.pt
-!models/face_detection_yunet_2023mar.onnx
-kernel.errors.txt
 
-# Dataset, Data Mining & Kaggle Notebooks - Keep Local Only (Do Not Publish)
-src/mining/
-notebooks/
-configs/
-scripts/
-tests/unit/
-src/biometrics/estimation/dataset.py
-src/biometrics/estimation/losses.py
-images/
-labels/
-reports/
+# Large Binary & Archive Guardrails (never commit datasets or model weights)
+*.onnx
+*.pt
+*.pth
+*.wds
+*.tar
+*.tar.gz
+*.tgz
+*.parquet
+*.npz
+*.npy
 *.jpg
 *.jpeg
-.agents/
-.hypothesis/
-.pytest_cache/
-.benchmarks/
+*.png
+*.mp4
+*.avi
+*.mov
 
-# Virtual environments
+# Local Caches, Tooling & Agent State
+.agents/
+.pytest_cache/
+.ruff_cache/
+.hypothesis/
+.benchmarks/
+logs/
+kernel.errors.txt
+AGENT_SYNC_NOTICE.md
+
+# Virtual Environments
 .venv/
 venv/
 env/
@@ -35,18 +45,17 @@ __pycache__/
 *.py[cod]
 *$py.class
 
-# IDE
+# IDE & OS
 .vscode/
 .idea/
-
-# Training outputs
-runs/
-outputs/
-wandb/
-
-# Jupyter
-.ipynb_checkpoints/
-
-# OS
 .DS_Store
 Thumbs.db
+
+# Security & Credentials (NEVER commit)
+kaggle*.json
+*kaggle*.json
+.kaggle/
+credentials.json
+secrets/
+*.key
+*.pem

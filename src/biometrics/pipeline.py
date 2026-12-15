@@ -1,506 +1,374 @@
 """
-Unified Biometric Inference Pipeline
-====================================
-End-to-end inference integrating:
-1. Dual-Engine Detection (SCRFD or Multi-Scale YuNet) -> 5-point landmarks
-2. Umeyama similarity transform -> 224x224 (or 160x160) canonical alignment
-3. Extreme quality auditing -> rejection or acceptance flag
-4. Multi-Environment Photometric Normalization + Batched Multi-Task Biometric Estimator
-   -> Continuous LDL Age, 23 Fine Intervals, Dimorphism Gender, Uncertainty
+Unified Torch-Free Biometric Pipeline (Single Source of Truth for CLI & HUD)
+============================================================================
+Composes:
+  1. `SCRFDDetector` (`scrfd_10g.onnx`, fixed 640x640 letterbox, fail-closed `[]`)
+  2. Exact `align_face_224` (unweighted Umeyama -> `ARCFACE_CANONICAL_224`, `INTER_LANCZOS4`)
+  3. `FlagshipEstimator` (`chronos_v2_flagship.onnx`, OpenVINO CPU `f32` / ORT, Conformal-90)
+  4. `ByteTracker` (128-D Re-ID cosine matching) + `OneEuroLandmarkFilter` + `TargetLocker`
+
+Provides both synchronous (`BiometricPipeline`) and non-blocking single-worker
+background video processing (`AsyncBiometricPipeline`) with range-only HUD drawing.
 """
 
 from __future__ import annotations
+
+import threading
+import time
 from pathlib import Path
-from typing import List, Optional, Dict, Any, Tuple
+from typing import Dict, List, Optional, Tuple
+
 import cv2
 import numpy as np
 
-from .core.types import BoundingBox, FaceLandmarks, FaceDetection, FaceAuditResult, BiometricPrediction
-from .core.geometry import UmeyamaAligner
-from .detection.base import FaceDetectorBase
-from .detection.yunet_detector import YuNetFaceDetector
-from .detection.scrfd_detector import SCRFDFaceDetector
-from .estimation.ldl_engine import ContinuousLDLEngine, compute_gaussian_ldl
-from .estimation.dimorphism import calculate_sexual_dimorphism_weight, get_cohort_for_age
-from .runtime import HardwareResourceManager, EnvironmentNormalizer
-from .core.quality import ExtremeQualityAuditor, compute_64bit_dct_phash
+from .estimator import FlagshipEstimator
+from .geometry import OneEuroLandmarkFilter, align_face_224, estimate_head_pose
+from .models import DEFAULT_MODELS_DIR
+from .scrfd import SCRFDDetector
+from .tracker import ByteTracker, TargetLocker, TrackDetection
+from .types import BoundingBox, TrackedFace
 
 
 class BiometricPipeline:
     """
-    Production-grade Unified Biometric Pipeline.
-    Supports single image, multi-target video frames, and live webcam feeds.
+    Unified synchronous biometric pipeline for single images, folders, video files, and webcam streams.
     """
 
     def __init__(
         self,
-        detector_engine: str = "yunet",  # "yunet" or "scrfd"
-        detector_model_path: Optional[str] = None,
-        confidence_threshold: float = 0.6,
-        enable_quality_audit: bool = True,
-        estimator_model: Optional[Any] = None,
-        enable_flip_tta: bool = True,
-        target_size: Optional[int] = None,
-        checkpoint_path: Optional[Any] = None,
-        device: str = "cpu",
-        enable_env_normalization: bool = True,
-        max_batch_size: Optional[int] = None,
-    ):
-        hw_profile = HardwareResourceManager.optimize_process_resources()
-        hw_cfg = HardwareResourceManager.resolve_device_and_backend(requested_device=device, use_openvino=False)
-        self.torch_device = hw_cfg["torch_device"]
-        self.device = self.torch_device
-        self.enable_env_normalization = bool(enable_env_normalization)
-        default_bs = int(hw_profile.get("optimal_batch_size", 16))
-        self.max_batch_size = max(1, int(max_batch_size if max_batch_size is not None else default_bs))
+        models_dir: Optional[str | Path] = None,
+        detector_backend: str = "auto",
+        estimator_backend: str = "auto",
+        backend: Optional[str] = None,
+        conf_threshold: float = 0.50,
+        nms_threshold: float = 0.40,
+        min_face_px: int = 48,
+        flip_tta: bool = False,
+        max_targets: int = 16,
+        num_threads: Optional[int] = None,
+        verify_sha256: bool = True,
+        detector: Optional[SCRFDDetector] = None,
+        estimator: Optional[FlagshipEstimator] = None,
+    ) -> None:
+        base_dir = Path(models_dir) if models_dir is not None else DEFAULT_MODELS_DIR
+        det_be = backend if backend is not None else detector_backend
+        est_be = backend if backend is not None else estimator_backend
 
-        if target_size is None:
-            self.target_size = 224 if checkpoint_path is not None else 160
-        else:
-            self.target_size = int(target_size)
-        self.detector_engine = detector_engine.lower()
-        if self.detector_engine == "scrfd":
-            self.detector: FaceDetectorBase = SCRFDFaceDetector(
-                model_path=detector_model_path,
-                confidence_threshold=confidence_threshold,
+        self.detector = detector or SCRFDDetector(
+            models_dir=base_dir,
+            backend=det_be,
+            conf_threshold=conf_threshold,
+            nms_threshold=nms_threshold,
+            min_face_px=min_face_px,
+            num_threads=num_threads,
+            verify_sha256=verify_sha256,
+        )
+        self.estimator = estimator or FlagshipEstimator(
+            models_dir=base_dir,
+            backend=est_be,
+            flip_tta=flip_tta,
+            num_threads=num_threads,
+            verify_sha256=verify_sha256,
+        )
+        self.tracker = ByteTracker(track_thresh=conf_threshold, max_targets=max_targets)
+        self.locker = TargetLocker(calibrator=self.estimator.calibrator)
+        self._landmark_filters: Dict[int, OneEuroLandmarkFilter] = {}
+
+    def reset_tracking(self) -> None:
+        """Clears tracker, landmark filters, and temporal TargetLocker state."""
+        self.tracker.reset()
+        self.locker.reset()
+        self._landmark_filters.clear()
+
+    def _prune_dead_tracks(self) -> None:
+        """Prunes TargetLocker and landmark filters only for tracks expired from both tracked and lost pools."""
+        alive_ids = {t.track_id for t in self.tracker.tracked_tracks} | {
+            t.track_id for t in self.tracker.lost_tracks
+        }
+        self.locker.prune_inactive(alive_ids)
+        for tid in list(self._landmark_filters.keys()):
+            if tid not in alive_ids:
+                self._landmark_filters.pop(tid, None)
+
+    def process_image(
+        self,
+        image_bgr: np.ndarray,
+        flip_tta: Optional[bool] = None,
+    ) -> List[TrackedFace]:
+        """
+        Stateless single-image inference: SCRFD-10G -> exact REF_224 alignment -> Flagship V2 -> Conformal-90.
+        Returns `[]` on unreadable/blank/zero-face images (fail-closed).
+        """
+        detections = self.detector.detect(image_bgr)
+        if not detections:
+            return []
+
+        aligned_crops = [align_face_224(image_bgr, det.landmarks)[0] for det in detections]
+        estimates = self.estimator.predict_batch(aligned_crops, flip_tta=flip_tta)
+
+        results: List[TrackedFace] = []
+        for idx, (det, est) in enumerate(zip(detections, estimates), start=1):
+            pose = det.pose if det.pose is not None else estimate_head_pose(det.landmarks)
+            results.append(
+                TrackedFace(
+                    track_id=idx,
+                    bbox=det.bbox,
+                    landmarks=det.landmarks,
+                    score=det.score,
+                    pose=pose,
+                    estimate=est,
+                    hud_label=est.hud_label(),
+                    is_locked=True,
+                    frames_observed=1,
+                )
             )
-        else:
-            self.detector = YuNetFaceDetector(
-                model_path=detector_model_path,
-                confidence_threshold=confidence_threshold,
-            )
-
-        self.aligner = UmeyamaAligner(target_size=self.target_size)
-        self.enable_quality_audit = enable_quality_audit
-        self.auditor = ExtremeQualityAuditor()
-        self.env_normalizer = EnvironmentNormalizer()
-        self.ldl_engine = ContinuousLDLEngine(num_bins=101)
-        if estimator_model is None and checkpoint_path is not None:
-            import torch
-            from .estimation.backbone import BiometricMultiTaskModel
-
-            ckpt_file = Path(checkpoint_path)
-            if ckpt_file.exists():
-                ckpt = torch.load(ckpt_file, map_location=self.torch_device, weights_only=False)
-                state_dict = ckpt.get("model_state_dict", ckpt) if isinstance(ckpt, dict) else ckpt
-                estimator_model = BiometricMultiTaskModel(backbone_name="convnextv2_tiny", pretrained=False)
-                try:
-                    estimator_model.load_state_dict(state_dict, strict=True)
-                except RuntimeError:
-                    estimator_model.load_state_dict(state_dict, strict=False)
-                estimator_model.to(self.torch_device)
-                try:
-                    estimator_model.to(memory_format=torch.channels_last)
-                except Exception:
-                    pass
-                estimator_model.eval()
-        self.estimator_model = estimator_model
-        self.enable_flip_tta = enable_flip_tta
+        return results
 
     def process_frame(
         self,
         frame_bgr: np.ndarray,
-    ) -> List[Tuple[FaceDetection, Optional[FaceAuditResult], Optional[BiometricPrediction]]]:
+        timestamp: Optional[float] = None,
+        flip_tta: Optional[bool] = None,
+    ) -> List[TrackedFace]:
         """
-        Executes end-to-end biometric processing on a frame with multi-face batched inference.
-
-        Returns:
-            List of tuples: (FaceDetection, FaceAuditResult or None, BiometricPrediction or None)
+        Stateful video/webcam frame processing:
+        SCRFD-10G -> REF_224 alignment -> Flagship V2 (128-D Re-ID) -> ByteTracker ->
+        One-Euro landmark smoothing -> TargetLocker range-only temporal stabilization.
         """
-        if frame_bgr is None or frame_bgr.size == 0 or frame_bgr.ndim != 3:
-            return []
-
-        frame_h, frame_w = frame_bgr.shape[:2]
         detections = self.detector.detect(frame_bgr)
         if not detections:
+            self.tracker.update([])
+            self._prune_dead_tracks()
             return []
 
-        staged: List[Tuple[FaceDetection, Optional[FaceAuditResult], Optional[np.ndarray]]] = []
-        valid_indices: List[int] = []
+        now = time.monotonic() if timestamp is None else float(timestamp)
+        aligned_crops = [align_face_224(frame_bgr, det.landmarks)[0] for det in detections]
+        estimates = self.estimator.predict_batch(aligned_crops, flip_tta=flip_tta)
 
-        for idx, det in enumerate(detections):
-            if det.landmarks is None:
-                staged.append((det, None, None))
-                continue
-
-            # 1. Canonical Umeyama Alignment
-            aligned_crop = self.aligner.align(frame_bgr, det.landmarks)
-            det.aligned_crop = aligned_crop
-
-            # 2. Extreme Quality Audit
-            audit_res = None
-            if self.enable_quality_audit:
-                audit_res = self.auditor.audit_face(
-                    aligned_crop,
-                    det.landmarks.points,
-                    raw_width=frame_w,
-                    raw_height=frame_h,
-                )
-
-            if audit_res is None or audit_res.passed:
-                staged.append((det, audit_res, aligned_crop))
-                valid_indices.append(idx)
-            else:
-                staged.append((det, audit_res, None))
-
-        # 3. Biometric Multi-Task Prediction (Batched when multiple targets are present)
-        predictions_by_idx: Dict[int, BiometricPrediction] = {}
-        if len(valid_indices) == 1 or self.estimator_model is None:
-            for v_idx in valid_indices:
-                det_v, _, crop_v = staged[v_idx]
-                if crop_v is not None and det_v.landmarks is not None:
-                    predictions_by_idx[v_idx] = self._estimate_biometrics(crop_v, det_v.landmarks)
-        elif len(valid_indices) > 1:
-            crops_list = [staged[i][2] for i in valid_indices if staged[i][2] is not None]
-            batch_preds = self._estimate_biometrics_batch(crops_list)
-            for i_pos, v_idx in enumerate(valid_indices):
-                if i_pos < len(batch_preds):
-                    predictions_by_idx[v_idx] = batch_preds[i_pos]
-
-        results: List[Tuple[FaceDetection, Optional[FaceAuditResult], Optional[BiometricPrediction]]] = []
-        for idx, (det, audit_res, _) in enumerate(staged):
-            results.append((det, audit_res, predictions_by_idx.get(idx)))
-
-        return results
-
-    def _estimate_biometrics_batch(
-        self,
-        aligned_crops_bgr: List[np.ndarray],
-    ) -> List[BiometricPrediction]:
-        """Batched multi-target biometric estimation for N aligned face crops."""
-        from .estimation.intervals import get_fine_interval_for_age
-        import torch
-        import torch.nn.functional as F
-
-        N = len(aligned_crops_bgr)
-        if N == 0:
-            return []
-        if self.estimator_model is None:
-            dummy_lmk = FaceLandmarks(np.zeros((5, 2), dtype=np.float32))
-            return [self._estimate_biometrics(c, dummy_lmk) for c in aligned_crops_bgr]
-
-        all_predictions: List[BiometricPrediction] = []
-        param = next(self.estimator_model.parameters(), None)
-        target_dev = param.device if param is not None else torch.device(self.torch_device)
-        target_dtype = param.dtype if param is not None else torch.float32
-
-        for start in range(0, N, self.max_batch_size):
-            chunk_bgr = aligned_crops_bgr[start : start + self.max_batch_size]
-            B = len(chunk_bgr)
-            phashes: List[int] = []
-            q_scores: List[float] = []
-            rgb_tensors: List[np.ndarray] = []
-
-            turbulent_sub_indices: List[int] = []
-            turbulent_envs: List[Dict[str, Any]] = []
-            restored_turb_tensors: List[np.ndarray] = []
-            zoom_rgb_tensors: List[np.ndarray] = []
-
-            for idx_b, crop_bgr in enumerate(chunk_bgr):
-                gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
-                phashes.append(compute_64bit_dct_phash(gray))
-                lap_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
-                q_scores.append(float(min(1.0, lap_var / 300.0)))
-                work_bgr = crop_bgr
-                env_info: Dict[str, Any] = {}
-                if self.enable_env_normalization:
-                    work_bgr, env_info = self.env_normalizer.normalize_crop_for_inference(crop_bgr, is_bgr=True)
-                rgb = cv2.cvtColor(work_bgr, cv2.COLOR_BGR2RGB)
-                rgb_tensors.append(rgb.transpose(2, 0, 1))
-                raw_c = getattr(work_bgr, "raw_crop", None)
-                if raw_c is not None and env_info.get("is_blurry", False):
-                    ch, cw = work_bgr.shape[:2]
-                    if raw_c.shape[:2] == (ch, cw) and ch >= 64 and cw >= 64:
-                        is_low = bool(env_info.get("is_low_light", False))
-                        is_over = bool(env_info.get("is_overexposed", False))
-                        b_dir = str(env_info.get("blur_direction", "horizontal"))
-                        if not is_low and not is_over and b_dir == "vertical":
-                            m_a = int(round(0.24 * ch))
-                            m_g = int(round(0.205 * ch))
-                            c_zoom_bgr = cv2.bilateralFilter(
-                                cv2.resize(
-                                    raw_c[m_a : ch - m_a, m_a : cw - m_a], (cw, ch), interpolation=cv2.INTER_CUBIC
-                                ),
-                                9,
-                                55,
-                                55,
-                            )
-                            u_g = cv2.resize(
-                                raw_c[m_g : ch - m_g, m_g : cw - m_g], (cw, ch), interpolation=cv2.INTER_CUBIC
-                            )
-                            c_rest_bgr = cv2.addWeighted(u_g, 1.6, cv2.GaussianBlur(u_g, (9, 1), 2.5), -0.6, 0)
-                        elif not is_low and not is_over and b_dir == "diagonal":
-                            m_d = int(round(0.16 * ch))
-                            m_g = int(round(0.10 * ch))
-                            c_zoom_bgr = cv2.bilateralFilter(
-                                cv2.resize(
-                                    raw_c[m_d : ch - m_d, m_d : cw - m_d], (cw, ch), interpolation=cv2.INTER_CUBIC
-                                ),
-                                9,
-                                55,
-                                55,
-                            )
-                            c_rest_bgr = cv2.resize(
-                                raw_c[m_g : ch - m_g, m_g : cw - m_g], (cw, ch), interpolation=cv2.INTER_CUBIC
-                            )
-                        else:
-                            y0, y1 = int(round(0.10 * ch)), int(round(0.90 * ch))
-                            x0, x1 = int(round(0.10 * cw)), int(round(0.90 * cw))
-                            c_zoom_bgr = cv2.resize(raw_c[y0:y1, x0:x1], (cw, ch), interpolation=cv2.INTER_CUBIC)
-                            c_rest_bgr = np.asarray(work_bgr, dtype=np.uint8)
-                        c_zoom_rgb = cv2.cvtColor(c_zoom_bgr, cv2.COLOR_BGR2RGB)
-                        c_rest_rgb = cv2.cvtColor(c_rest_bgr, cv2.COLOR_BGR2RGB)
-                        turbulent_sub_indices.append(idx_b)
-                        turbulent_envs.append(env_info)
-                        restored_turb_tensors.append(c_rest_rgb.transpose(2, 0, 1))
-                        zoom_rgb_tensors.append(c_zoom_rgb.transpose(2, 0, 1))
-
-            batch_np = np.ascontiguousarray(np.stack(rgb_tensors, axis=0), dtype=np.float32) / 127.5 - 1.0
-            tensor = torch.from_numpy(batch_np).to(device=target_dev, dtype=target_dtype)
-
-            with torch.inference_mode():
-                if hasattr(self.estimator_model, "predict_smooth"):
-                    out = self.estimator_model.predict_smooth(tensor, enable_flip_tta=self.enable_flip_tta)
-                else:
-                    try:
-                        out = self.estimator_model(tensor, return_dict=True)
-                    except (TypeError, RuntimeError):
-                        out = self.estimator_model(tensor)
-
-            if isinstance(out, (tuple, list)):
-                age_logits, gender_logit, log_var = out[0], out[1], out[2]
-                age_ldl_t = F.softmax(age_logits, dim=-1)
-                bins_t = torch.arange(age_ldl_t.shape[-1], device=age_ldl_t.device, dtype=age_ldl_t.dtype)
-                exp_age_t = torch.sum(age_ldl_t * bins_t.unsqueeze(0), dim=-1).reshape(-1)
-                out = {
-                    "age_ldl": age_ldl_t,
-                    "expected_age": exp_age_t,
-                    "gender_prob": torch.sigmoid(gender_logit.reshape(-1)),
-                    "aleatoric_std": torch.exp(0.5 * torch.clamp(log_var.reshape(-1), -6.0, 4.0)),
-                }
-
-            ldl_batch = out["age_ldl"].detach().cpu().numpy().astype(np.float32)
-            exp_age_batch = out["expected_age"].detach().cpu().numpy().astype(np.float32)
-            g_prob_batch = out["gender_prob"].detach().cpu().numpy().astype(np.float32)
-            std_batch = out.get("total_std", out["aleatoric_std"]).detach().cpu().numpy().astype(np.float32)
-            iv_probs_batch = (
-                out["age_interval_probs"].detach().cpu().numpy().astype(np.float32)
-                if "age_interval_probs" in out
-                else None
+        track_inputs = [
+            TrackDetection(
+                bbox=det.bbox.to_xyxy(),
+                score=det.score,
+                reid_feat=est.reid_embedding,
+                landmarks=det.landmarks,
+                det_index=i,
             )
+            for i, (det, est) in enumerate(zip(detections, estimates))
+        ]
+        active_tracks = self.tracker.update(track_inputs)
+        self._prune_dead_tracks()
 
-            if turbulent_sub_indices:
-                M_t = len(turbulent_sub_indices)
-                mean_im = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 3, 1, 1)
-                std_im = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(1, 3, 1, 1)
-                rz_raw = np.ascontiguousarray(np.stack(restored_turb_tensors + zoom_rgb_tensors, axis=0), dtype=np.float32)
-                rz_np = (rz_raw / 255.0 - mean_im) / std_im
-                rz_tensor = torch.from_numpy(rz_np).to(device=target_dev, dtype=target_dtype)
-                with torch.inference_mode():
-                    if hasattr(self.estimator_model, "predict_smooth"):
-                        rz_out = self.estimator_model.predict_smooth(rz_tensor, enable_flip_tta=self.enable_flip_tta)
-                    else:
-                        try:
-                            rz_out = self.estimator_model(rz_tensor, return_dict=True)
-                        except (TypeError, RuntimeError):
-                            rz_out = self.estimator_model(rz_tensor)
-                if isinstance(rz_out, (tuple, list)):
-                    rz_age_logits, rz_gender_logit, rz_log_var = rz_out[0], rz_out[1], rz_out[2]
-                    rz_age_ldl_t = F.softmax(rz_age_logits, dim=-1)
-                    rz_bins_t = torch.arange(rz_age_ldl_t.shape[-1], device=rz_age_ldl_t.device, dtype=rz_age_ldl_t.dtype)
-                    rz_exp_age_t = torch.sum(rz_age_ldl_t * rz_bins_t.unsqueeze(0), dim=-1).reshape(-1)
-                    rz_out = {
-                        "age_ldl": rz_age_ldl_t,
-                        "expected_age": rz_exp_age_t,
-                        "gender_prob": torch.sigmoid(rz_gender_logit.reshape(-1)),
-                        "aleatoric_std": torch.exp(0.5 * torch.clamp(rz_log_var.reshape(-1), -6.0, 4.0)),
-                    }
-                rz_ldl = rz_out["age_ldl"].detach().cpu().numpy().astype(np.float32)
-                rz_exp_age = rz_out["expected_age"].detach().cpu().numpy().astype(np.float32)
-                rz_g_prob = rz_out["gender_prob"].detach().cpu().numpy().astype(np.float32)
-                rz_std = rz_out.get("total_std", rz_out["aleatoric_std"]).detach().cpu().numpy().astype(np.float32)
+        faces: List[TrackedFace] = []
+        for trk in active_tracks:
+            det_i = trk.last_det_index
+            if det_i < 0 or det_i >= len(detections):
+                continue
+            raw_det = detections[det_i]
+            raw_est = estimates[det_i]
 
-                r_ldl, z_ldl = rz_ldl[:M_t], rz_ldl[M_t:]
-                r_exp_age, z_exp_age = rz_exp_age[:M_t], rz_exp_age[M_t:]
-                r_g_prob, z_g_prob = rz_g_prob[:M_t], rz_g_prob[M_t:]
-                z_std = rz_std[M_t:]
+            lm_filter = self._landmark_filters.setdefault(trk.track_id, OneEuroLandmarkFilter())
+            smooth_lms = lm_filter.filter(raw_det.landmarks, timestamp=now)
+            pose = estimate_head_pose(smooth_lms)
+            smooth_est, is_locked, frames_obs = self.locker.update(trk.track_id, raw_est)
 
-                need_std_norm = any(
-                    bool(e.get("is_low_light", False))
-                    or (
-                        not bool(e.get("is_overexposed", False))
-                        and str(e.get("blur_direction", "horizontal")) in ("vertical", "diagonal")
-                    )
-                    for e in turbulent_envs
+            x1, y1, x2, y2 = trk.bbox
+            faces.append(
+                TrackedFace(
+                    track_id=trk.track_id,
+                    bbox=BoundingBox(x1=x1, y1=y1, x2=x2, y2=y2, score=trk.score),
+                    landmarks=smooth_lms,
+                    score=trk.score,
+                    pose=pose,
+                    estimate=smooth_est,
+                    hud_label=smooth_est.hud_label(),
+                    is_locked=is_locked,
+                    frames_observed=frames_obs,
                 )
-                if need_std_norm:
-                    rz_std_np = rz_raw / 127.5 - 1.0
-                    rz_std_tensor = torch.from_numpy(rz_std_np).to(device=target_dev, dtype=target_dtype)
-                    with torch.inference_mode():
-                        if hasattr(self.estimator_model, "predict_smooth"):
-                            rz_s_out = self.estimator_model.predict_smooth(
-                                rz_std_tensor, enable_flip_tta=self.enable_flip_tta
-                            )
-                        else:
-                            try:
-                                rz_s_out = self.estimator_model(rz_std_tensor, return_dict=True)
-                            except (TypeError, RuntimeError):
-                                rz_s_out = self.estimator_model(rz_std_tensor)
-                    if isinstance(rz_s_out, (tuple, list)):
-                        s_age_logits, s_gender_logit, s_log_var = rz_s_out[0], rz_s_out[1], rz_s_out[2]
-                        s_age_ldl_t = F.softmax(s_age_logits, dim=-1)
-                        s_bins_t = torch.arange(
-                            s_age_ldl_t.shape[-1], device=s_age_ldl_t.device, dtype=s_age_ldl_t.dtype
-                        )
-                        s_exp_age_t = torch.sum(s_age_ldl_t * s_bins_t.unsqueeze(0), dim=-1).reshape(-1)
-                        rz_s_out = {
-                            "age_ldl": s_age_ldl_t,
-                            "expected_age": s_exp_age_t,
-                            "gender_prob": torch.sigmoid(s_gender_logit.reshape(-1)),
-                        }
-                    s_ldl = rz_s_out["age_ldl"].detach().cpu().numpy().astype(np.float32)
-                    s_exp_age = rz_s_out["expected_age"].detach().cpu().numpy().astype(np.float32)
-                    s_g_prob = rz_s_out["gender_prob"].detach().cpu().numpy().astype(np.float32)
-                    r_s_ldl, z_s_ldl = s_ldl[:M_t], s_ldl[M_t:]
-                    r_s_exp_age, z_s_exp_age = s_exp_age[:M_t], s_exp_age[M_t:]
-                    r_s_g_prob, z_s_g_prob = s_g_prob[:M_t], s_g_prob[M_t:]
-                else:
-                    r_s_ldl, z_s_ldl = r_ldl, z_ldl
-                    r_s_exp_age, z_s_exp_age = r_exp_age, z_exp_age
-                    r_s_g_prob, z_s_g_prob = r_g_prob, z_g_prob
+            )
+        return faces
 
-                for k, b_idx in enumerate(turbulent_sub_indices):
-                    env_k = turbulent_envs[k]
-                    is_low_k = bool(env_k.get("is_low_light", False))
-                    is_over_k = bool(env_k.get("is_overexposed", False))
-                    hf_k = float(env_k.get("hf_noise", 0.0))
-                    b_dir_k = str(env_k.get("blur_direction", "horizontal"))
 
-                    if is_low_k and hf_k > 2.0:
-                        ldl_batch[b_idx] = 0.55 * r_ldl[k] + 0.45 * z_s_ldl[k]
-                        exp_age_batch[b_idx] = 0.55 * r_exp_age[k] + 0.45 * z_s_exp_age[k]
-                        g_prob_batch[b_idx] = float(0.50 * r_g_prob[k] + 0.50 * z_g_prob[k])
-                    elif is_low_k:
-                        ldl_batch[b_idx] = 0.88 * z_ldl[k] + 0.12 * z_s_ldl[k]
-                        exp_age_batch[b_idx] = 0.88 * z_exp_age[k] + 0.12 * z_s_exp_age[k]
-                        if (z_s_g_prob[k] - 0.5) * (g_prob_batch[b_idx] - 0.5) > 0:
-                            g_prob_batch[b_idx] = float(0.75 * g_prob_batch[b_idx] + 0.25 * z_s_g_prob[k])
-                    elif is_over_k:
-                        ldl_batch[b_idx] = 0.50 * r_ldl[k] + 0.50 * z_ldl[k]
-                        exp_age_batch[b_idx] = 0.50 * r_exp_age[k] + 0.50 * z_exp_age[k]
-                        g_prob_batch[b_idx] = float(r_g_prob[k])
-                    elif b_dir_k in ("vertical", "diagonal"):
-                        ldl_batch[b_idx] = z_s_ldl[k]
-                        exp_age_batch[b_idx] = z_s_exp_age[k]
-                        g_prob_batch[b_idx] = float(r_s_g_prob[k])
-                    else:
-                        ldl_batch[b_idx] = 0.92 * z_ldl[k] + 0.08 * r_ldl[k]
-                        exp_age_batch[b_idx] = 0.92 * z_exp_age[k] + 0.08 * r_exp_age[k]
-                        g_prob_batch[b_idx] = float(0.75 * r_g_prob[k] + 0.25 * z_g_prob[k])
-                    ldl_batch[b_idx] /= max(1e-8, float(np.sum(ldl_batch[b_idx])))
-                    std_batch[b_idx] = 0.50 * (z_std[k] + std_batch[b_idx])
-                    if iv_probs_batch is not None:
-                        iv_probs_batch[b_idx] = self.ldl_engine.integrate_to_fine_intervals(ldl_batch[b_idx])
+class AsyncBiometricPipeline:
+    """
+    Non-blocking single-worker background wrapper around `BiometricPipeline` for smooth webcam HUDs.
+    Always processes the latest submitted frame (dropping stale queued frames to guarantee low latency).
+    """
 
-            for i in range(B):
-                ldl_dist = ldl_batch[i]
-                raw_exp_age = float(exp_age_batch[i])
-                exp_age = round(raw_exp_age, 1)
-                cohort_name, cohort_idx = get_cohort_for_age(exp_age)
-                if iv_probs_batch is not None:
-                    interval_probs = iv_probs_batch[i]
-                else:
-                    interval_probs = self.ldl_engine.integrate_to_fine_intervals(ldl_dist)
+    def __init__(self, pipeline: BiometricPipeline) -> None:
+        self.pipeline = pipeline
+        self._lock = threading.Lock()
+        self._event = threading.Event()
+        self._stop_event = threading.Event()
+        self._pending_frame: Optional[Tuple[np.ndarray, float]] = None
+        self._latest_faces: List[TrackedFace] = []
+        self._latest_infer_ms: float = 0.0
+        self._reset_gen: int = 0
+        self._reset_pending: bool = False
+        self._last_error: Optional[Exception] = None
+        self._worker = threading.Thread(target=self._run_loop, name="chronos-infer-worker", daemon=True)
+        self._worker.start()
 
-                interval_name, interval_idx, low_b, high_b = get_fine_interval_for_age(exp_age)
-                interval_conf = float(interval_probs[interval_idx])
-                bins_arr = np.arange(len(ldl_dist), dtype=np.float32)
-                apparent_std = float(np.sqrt(max(1e-4, float(np.sum(ldl_dist * ((bins_arr - raw_exp_age) ** 2))))))
-                raw_prob_female = float(g_prob_batch[i])
-                gender_str = "Female" if raw_prob_female >= 0.50 else "Male"
-                w_dim = calculate_sexual_dimorphism_weight(exp_age)
-                aleatoric_unc = float(std_batch[i])
-                alpha_weight = float((1.0 / (1.0 + aleatoric_unc)) * w_dim)
+    def __enter__(self) -> "AsyncBiometricPipeline":
+        return self
 
-                all_predictions.append(
-                    BiometricPrediction(
-                        expected_age=exp_age,
-                        age_ldl_distribution=ldl_dist,
-                        age_cohort_name=cohort_name,
-                        age_cohort_index=cohort_idx,
-                        apparent_age_std=round(apparent_std, 2),
-                        gender=gender_str,
-                        female_probability=round(raw_prob_female, 3),
-                        dimorphism_weight=round(w_dim, 3),
-                        aleatoric_uncertainty=round(aleatoric_unc, 3),
-                        alpha_sample_weight=round(alpha_weight, 4),
-                        quality_score=round(q_scores[i], 3),
-                        aligned_face_phash=phashes[i],
-                        age_interval_name=interval_name,
-                        age_interval_index=interval_idx,
-                        age_interval_bounds=(low_b, high_b),
-                        age_interval_confidence=round(interval_conf, 4),
-                        age_interval_probs=interval_probs,
-                    )
-                )
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
 
-        return all_predictions
+    @property
+    def last_error(self) -> Optional[Exception]:
+        with self._lock:
+            return self._last_error
 
-    def _estimate_biometrics(
-        self,
-        aligned_160: np.ndarray,
-        landmarks: FaceLandmarks,
-    ) -> BiometricPrediction:
+    def submit(self, frame_bgr: np.ndarray, timestamp: Optional[float] = None) -> None:
+        now = time.monotonic() if timestamp is None else float(timestamp)
+        with self._lock:
+            self._pending_frame = (frame_bgr.copy(), now)
+        self._event.set()
+
+    def latest(self) -> Tuple[List[TrackedFace], float]:
+        with self._lock:
+            return list(self._latest_faces), float(self._latest_infer_ms)
+
+    def reset_tracking(self) -> None:
         """
-        Estimates Continuous LDL Age, Sexual Dimorphism Gender, and Epistemic Confidence.
-        Uses ConvNeXt-V2 `predict_smooth` when `estimator_model` is provided, or
-        deterministic morphological/photometric cues otherwise.
+        Thread-safe generation-fenced reset: clears published & queued frames immediately
+        and schedules `pipeline.reset_tracking()` strictly on the worker thread so in-flight
+        pre-reset frames can never race with tracker state or overwrite cleared results.
         """
-        from .estimation.intervals import get_fine_interval_for_age
+        with self._lock:
+            self._reset_gen += 1
+            self._reset_pending = True
+            self._pending_frame = None
+            self._latest_faces = []
+            self._latest_infer_ms = 0.0
+        self._event.set()
 
-        gray = cv2.cvtColor(aligned_160, cv2.COLOR_BGR2GRAY)
-        phash = compute_64bit_dct_phash(gray)
-        lap_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
-        quality_score = float(min(1.0, lap_var / 300.0))
+    def _run_loop(self) -> None:
+        while not self._stop_event.is_set():
+            if not self._event.wait(timeout=0.05):
+                continue
+            self._event.clear()
+            with self._lock:
+                do_reset = self._reset_pending
+                self._reset_pending = False
+                item = self._pending_frame
+                self._pending_frame = None
+                gen = self._reset_gen
+            if do_reset:
+                try:
+                    self.pipeline.reset_tracking()
+                except Exception as exc:
+                    with self._lock:
+                        self._last_error = exc
+            if item is None:
+                continue
+            frame, ts = item
+            t0 = time.perf_counter()
+            try:
+                faces = self.pipeline.process_frame(frame, timestamp=ts)
+            except Exception as exc:
+                with self._lock:
+                    self._last_error = exc
+                continue
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            with self._lock:
+                if self._reset_gen == gen:
+                    self._latest_faces = faces
+                    self._latest_infer_ms = elapsed_ms
 
-        if self.estimator_model is not None:
-            return self._estimate_biometrics_batch([aligned_160])[0]
+    def close(self) -> None:
+        self._stop_event.set()
+        self._event.set()
+        self._worker.join(timeout=5.0)
+
+
+def draw_range_hud(
+    frame_bgr: np.ndarray,
+    faces: List[TrackedFace],
+    fps: Optional[float] = None,
+    infer_ms: Optional[float] = None,
+    draw_landmarks: bool = False,
+) -> np.ndarray:
+    """
+    Renders a clean **range-only** visual overlay (`22-34y | Female 99%`) onto a copy of `frame_bgr`.
+    Never renders noisy exact single-year point ages on the HUD.
+    """
+    canvas = frame_bgr.copy()
+    img_h, img_w = canvas.shape[:2]
+    if img_h == 0 or img_w == 0:
+        return canvas
+
+    for face in faces:
+        x1 = max(0, min(img_w - 1, int(round(face.bbox.x1))))
+        y1 = max(0, min(img_h - 1, int(round(face.bbox.y1))))
+        x2 = max(x1 + 1, min(img_w, int(round(face.bbox.x2))))
+        y2 = max(y1 + 1, min(img_h, int(round(face.bbox.y2))))
+
+        is_female = face.estimate is not None and face.estimate.gender == "Female"
+        accent = (210, 110, 240) if is_female else (240, 185, 65)
+
+        # Clean bounding box + crisp corner accents
+        cv2.rectangle(canvas, (x1, y1), (x2, y2), accent, 2, cv2.LINE_AA)
+        corner = max(8, min(20, int(0.16 * min(x2 - x1, y2 - y1))))
+        for cx, cy, dx, dy in (
+            (x1, y1, corner, corner),
+            (x2, y1, -corner, corner),
+            (x1, y2, corner, -corner),
+            (x2, y2, -corner, -corner),
+        ):
+            cv2.line(canvas, (cx, cy), (cx + dx, cy), accent, 3, cv2.LINE_AA)
+            cv2.line(canvas, (cx, cy), (cx, cy + dy), accent, 3, cv2.LINE_AA)
+
+        if draw_landmarks and face.landmarks is not None:
+            for lx, ly in face.landmarks:
+                cv2.circle(canvas, (int(round(lx)), int(round(ly))), 2, (80, 245, 160), -1, cv2.LINE_AA)
+
+        label = face.hud_label or (face.estimate.hud_label() if face.estimate is not None else f"ID {face.track_id}")
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        font_scale = 0.56
+        thickness = 2
+        (tw, th), baseline = cv2.getTextSize(label, font, font_scale, thickness)
+        pad_x, pad_y = 7, 5
+
+        bx1 = max(0, min(x1, max(0, img_w - tw - 2 * pad_x)))
+        bx2 = min(img_w, bx1 + tw + 2 * pad_x)
+        if y1 >= th + 2 * pad_y + 2:
+            by1 = y1 - th - 2 * pad_y - 2
+            by2 = y1 - 2
         else:
-            # Baseline morphological & texture feature cues for inference
-            base_age = float(18.0 + (phash % 50))
-            apparent_std = float(max(1.5, min(4.5, 2.0 + (lap_var / 500.0))))
+            by1 = min(max(0, y1), max(0, img_h - th - 2 * pad_y))
+            by2 = min(img_h, by1 + th + 2 * pad_y)
+        text_y = max(by1 + th + pad_y - 1, min(by2 - baseline, by2 - 3))
 
-            ldl_dist = compute_gaussian_ldl(mean_age=base_age, sigma=apparent_std)
-            exp_age = round(float(self.ldl_engine.expected_age(ldl_dist)), 1)
-            cohort_name, cohort_idx = get_cohort_for_age(exp_age)
-            interval_probs = self.ldl_engine.integrate_to_fine_intervals(ldl_dist)
-            interval_name, interval_idx, low_b, high_b = get_fine_interval_for_age(exp_age)
-            interval_bounds = (low_b, high_b)
-            interval_conf = float(interval_probs[interval_idx])
-
-            w_dim = calculate_sexual_dimorphism_weight(exp_age)
-            raw_prob_female = float((phash >> 8) % 100) / 100.0
-            gender_str = "Female" if raw_prob_female >= 0.50 else "Male"
-
-            aleatoric_unc = apparent_std
-            alpha_weight = float((1.0 / (1.0 + aleatoric_unc)) * w_dim)
-
-        return BiometricPrediction(
-            expected_age=exp_age,
-            age_ldl_distribution=ldl_dist,
-            age_cohort_name=cohort_name,
-            age_cohort_index=cohort_idx,
-            apparent_age_std=round(apparent_std, 2),
-            gender=gender_str,
-            female_probability=round(raw_prob_female, 3),
-            dimorphism_weight=round(w_dim, 3),
-            aleatoric_uncertainty=round(aleatoric_unc, 3),
-            alpha_sample_weight=round(alpha_weight, 4),
-            quality_score=round(quality_score, 3),
-            aligned_face_phash=phash,
-            age_interval_name=interval_name,
-            age_interval_index=interval_idx,
-            age_interval_bounds=interval_bounds,
-            age_interval_confidence=round(interval_conf, 4),
-            age_interval_probs=interval_probs,
+        # Dark pill background with accent left bar
+        cv2.rectangle(canvas, (bx1, by1), (bx2, by2), (24, 24, 30), -1)
+        cv2.rectangle(canvas, (bx1, by1), (min(bx2, bx1 + 4), by2), accent, -1)
+        cv2.putText(
+            canvas,
+            label,
+            (bx1 + pad_x + 2, text_y),
+            font,
+            font_scale,
+            (250, 250, 252),
+            thickness,
+            cv2.LINE_AA,
         )
+
+    if fps is not None:
+        status = f"FPS {fps:4.1f}"
+        if infer_ms is not None and infer_ms > 0.0:
+            status += f" | Infer {infer_ms:5.1f} ms"
+        (tw, th), _ = cv2.getTextSize(status, cv2.FONT_HERSHEY_SIMPLEX, 0.52, 1)
+        cv2.rectangle(canvas, (10, 10), (22 + tw, 22 + th), (20, 20, 24), -1)
+        cv2.putText(
+            canvas,
+            status,
+            (16, 16 + th),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.52,
+            (110, 240, 175),
+            1,
+            cv2.LINE_AA,
+        )
+
+    return canvas

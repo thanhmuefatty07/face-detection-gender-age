@@ -1,18 +1,26 @@
 """
-Biometric Target Locker Launcher (Local Edge OpenVINO/CUDA/CPU + Cloud Hybrid)
-==============================================================================
-Universal launcher with:
-1. Automatic Multi-Backend Camera Port Discovery (DirectShow, MSMF, V4L2, AVFoundation)
-2. Deep Hardware Resource Optimization (CPU Affinity, Thread Tuning, OpenVINO/CUDA/MPS)
-3. Multi-Environment Photometric Normalization & Multi-Target Tracking (ByteTrack + TargetLocker)
-4. Seamless Local Standalone Inference (`models/convnextv2_tiny_biometrics.pt`) + Optional Cloud Tunnel
+CHRONOS-HybridNet V2 Flagship + SCRFD-10G Real-Time HUD Client (Torch-Free)
+===========================================================================
+Clean webcam / video-file biometric overlay displaying calibrated Conformal-90
+age ranges ONLY (e.g. `22-34y | Female 99%`) powered by:
+  - SCRFD-10G (`models/scrfd_10g.onnx`, fixed 640x640 letterbox, fail-closed)
+  - Exact unweighted REF_224 Umeyama alignment
+  - CHRONOS-HybridNet V2 Flagship (`models/chronos_v2_flagship.onnx`, 96.71M)
+  - ByteTracker (128-D Re-ID) + One-Euro landmark smoothing + TargetLocker
+
+Controls:
+  [Q] / [ESC]  Quit
+  [R]          Reset tracker & temporal TargetLocker state
 """
+
+from __future__ import annotations
 
 import argparse
 import os
 import sys
 import time
 from pathlib import Path
+from typing import List, Optional, Union
 
 os.environ.setdefault("OPENCV_LOG_LEVEL", "OFF")
 os.environ.setdefault("OPENCV_VIDEOIO_DEBUG", "0")
@@ -21,179 +29,204 @@ ROOT_DIR = Path(__file__).resolve().parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-try:
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    if hasattr(sys.stderr, "reconfigure"):
-        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-except Exception:
-    pass
+import cv2  # noqa: E402
 
-from src.biometrics.inference.cloud_client import CloudInferenceClient
-from src.biometrics.runtime import CameraPortScanner, HardwareResourceManager
+from src.biometrics.models import DEFAULT_MODELS_DIR, ModelIntegrityError, ModelMissingError  # noqa: E402
+from src.biometrics.pipeline import (  # noqa: E402
+    AsyncBiometricPipeline,
+    BiometricPipeline,
+    draw_range_hud,
+)
 
 
-def print_camera_scan_report(max_index: int = 6):
-    print("=" * 72)
-    print("🔍 Đang quét các cổng Camera khả dụng (DirectShow / MSMF / AVFoundation / V4L2)...")
-    os_names = CameraPortScanner.enumerate_os_camera_names()
-    if os_names:
-        print(f"📋 Thiết bị phần cứng phát hiện từ HĐH: {', '.join(os_names)}")
-    ports = CameraPortScanner.scan_available_ports(max_index=max_index)
-    if not ports:
-        print("⚠️ Không tìm thấy cổng camera vật lý/iVCam nào đang phát tín hiệu.")
-        print("   -> Hãy cắm USB Webcam, bật ứng dụng iVCam/DroidCam, hoặc chạy với --demo.")
-    else:
-        for p in ports:
-            status = "LIVE RGB" if (p.is_live_signal and p.is_color) else ("LIVE" if p.is_live_signal else "STANDBY/BLANK")
-            print(
-                f"  ✅ Cổng [{p.port}] ({p.backend_name}): {p.device_name} | "
-                f"{p.width}x{p.height} @ {p.fps:.0f}fps | {status} | Score={p.score:.1f}"
-            )
-    print("=" * 72)
-    return ports
+def _configure_stdio() -> None:
+    try:
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        if hasattr(sys.stderr, "reconfigure"):
+            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Biometric Target Locker HUD (Local Edge + Cloud Hybrid)")
+def _parse_source(raw: str) -> Union[int, str]:
+    text = str(raw).strip()
+    if text.lower() in ("auto", "default", ""):
+        return 0
+    try:
+        return int(text)
+    except ValueError:
+        return text
+
+
+def _open_capture(source: Union[int, str]) -> cv2.VideoCapture:
+    if isinstance(source, int):
+        if sys.platform == "win32":
+            cap = cv2.VideoCapture(source, cv2.CAP_DSHOW)
+            if cap.isOpened():
+                return cap
+            cap.release()
+        elif sys.platform == "darwin":
+            cap = cv2.VideoCapture(source, cv2.CAP_AVFOUNDATION)
+            if cap.isOpened():
+                return cap
+            cap.release()
+        return cv2.VideoCapture(source)
+    return cv2.VideoCapture(source)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="CHRONOS-HybridNet V2 Flagship + SCRFD-10G Real-Time Biometric HUD (Torch-Free)"
+    )
     parser.add_argument(
-        "--server",
+        "--source",
         type=str,
-        default="ws://localhost:8000/ws/infer",
-        help="Optional Kaggle WebSocket/REST URL (auto-falls back to local ConvNeXt-V2 model when offline)",
+        default="0",
+        help="Camera index (e.g. '0', '1') or path/URL to video stream (default: '0').",
     )
     parser.add_argument(
         "--camera",
         type=str,
-        default="auto",
-        help="Camera port index ('auto', 0, 1, 2...) or video file / RTSP / HTTP stream URL",
-    )
-    parser.add_argument(
-        "--device",
-        type=str,
-        default="auto",
-        help="Execution hardware ('auto', 'openvino', 'cuda', 'cpu', 'ov_gpu')",
-    )
-    parser.add_argument(
-        "--max-targets",
-        type=int,
-        default=16,
-        help="Maximum simultaneous locked face targets (default: 16)",
-    )
-    parser.add_argument(
-        "--target-size",
-        type=int,
-        default=224,
-        help="Canonical Umeyama alignment resolution (default: 224)",
-    )
-    parser.add_argument(
-        "--no-cloud",
-        action="store_true",
-        help="Force 100% local offline inference using models/convnextv2_tiny_biometrics.pt",
-    )
-    parser.add_argument(
-        "--list-cameras",
-        action="store_true",
-        help="Scan and list all available camera ports and exit",
-    )
-    parser.add_argument(
-        "--demo",
-        action="store_true",
-        help="Use synthetic multi-target camera stream if no physical camera is found",
-    )
-    parser.add_argument(
-        "--max-frames",
-        type=int,
         default=None,
-        help="Optional maximum number of frames to process before exiting",
+        help="Alias for --source.",
     )
     parser.add_argument(
-        "--no-display",
-        action="store_true",
-        help="Run headless without opening OpenCV GUI window",
+        "--backend",
+        choices=["auto", "openvino", "onnxruntime"],
+        default="auto",
+        help="Inference runtime backend (default: auto).",
     )
-    args = parser.parse_args()
-
-    hw_profile = HardwareResourceManager.optimize_process_resources()
-    hw_backend = HardwareResourceManager.resolve_device_and_backend(args.device)
-
-    if args.list_cameras:
-        print_camera_scan_report()
-        return
-
-    if args.demo or args.camera.strip().lower() in ("demo", "synthetic"):
-        args.demo = True
-        cam_source = "demo"
-    elif args.camera.strip().lower() in ("auto", "scan", "default", ""):
-        cam_source = "auto"
-    else:
-        try:
-            cam_source = int(args.camera)
-        except ValueError:
-            cam_source = args.camera
-
-    best_cam = CameraPortScanner.find_best_camera_port(cam_source)
-    if not best_cam.can_read and not args.demo:
-        print_camera_scan_report()
-        print("⏳ Chờ kết nối camera (cắm Webcam hoặc mở iVCam trong 6 giây, hoặc tự động chuyển chế độ Demo)...")
-        for _ in range(3):
-            time.sleep(2.0)
-            best_cam = CameraPortScanner.find_best_camera_port("auto")
-            if best_cam.can_read:
-                cam_source = best_cam.port
-                break
-        if not best_cam.can_read:
-            print("💡 Chưa phát hiện camera vật lý -> Tự động kích hoạt luồng giả lập đa mục tiêu (Demo Mode).")
-            args.demo = True
-            cam_source = "demo"
-            best_cam = CameraPortScanner.find_best_camera_port("demo")
-    elif not best_cam.can_read and args.demo:
-        cam_source = "demo"
-        best_cam = CameraPortScanner.find_best_camera_port("demo")
-    elif best_cam.can_read:
-        cam_source = best_cam.port
-
-    use_cloud = (not args.no_cloud) and (args.server != "ws://localhost:8000/ws/infer")
-
-    print("=" * 72)
-    print("🚀 Biometric Multi-Target Locker [ConvNeXt-V2 224x224]")
-    print(
-        f"⚙️  Tài nguyên máy : {hw_profile['physical_cores']} nhân vật lý / {hw_profile['logical_cores']} luồng CPU | "
-        f"RAM khả dụng {hw_profile.get('available_ram_gb', 0.0):.1f}/{hw_profile.get('total_ram_gb', 0.0):.1f} GB | "
-        f"Backend={hw_backend['ov_device'] if hw_backend['use_openvino'] else hw_backend['torch_device'].upper()}"
+    tta_group = parser.add_mutually_exclusive_group()
+    tta_group.add_argument("--flip-tta", action="store_true", dest="flip_tta", help="Enable horizontal Flip-TTA.")
+    tta_group.add_argument(
+        "--no-flip-tta", action="store_false", dest="flip_tta", help="Disable horizontal Flip-TTA (default)."
     )
-    print(
-        f"📷 Cổng Camera    : {best_cam.port if best_cam.can_read else 'DEMO'} "
-        f"[{best_cam.backend_name}] ({best_cam.device_name})"
-    )
-    print(f"🎯 Đa mục tiêu    : Tối đa {args.max_targets} khuôn mặt @ {args.target_size}x{args.target_size}")
-    print("💡 Phím tắt HUD   : [ESC]/[Q] Thoát | [C] Đổi cổng Camera | [R] Khóa lại (Re-lock)")
-    print("=" * 72)
+    parser.set_defaults(flip_tta=False)
+    parser.add_argument("--show-fps", action="store_true", help="Display live FPS and inference latency overlay.")
+    parser.add_argument("--show-landmarks", action="store_true", help="Draw 5-point facial landmarks.")
+    parser.add_argument("--conf", type=float, default=0.50, help="SCRFD-10G confidence threshold (default: 0.50).")
+    parser.add_argument("--min-face", type=int, default=48, help="Minimum face box size in pixels (default: 48).")
+    parser.add_argument("--max-targets", type=int, default=16, help="Maximum simultaneous tracked faces (default: 16).")
+    parser.add_argument("--sync", action="store_true", help="Run inference synchronously on display thread.")
+    parser.add_argument("--max-frames", type=int, default=None, help="Optional frame limit before exiting.")
+    parser.add_argument("--no-display", action="store_true", help="Run headless without opening an OpenCV window.")
+    parser.add_argument("--models-dir", type=Path, default=DEFAULT_MODELS_DIR, help="Directory with verified models.")
+    return parser
 
-    client = CloudInferenceClient(
-        server_url=args.server,
-        max_targets=args.max_targets,
-        target_size=args.target_size,
-        enable_local_fallback=True,
-        device=args.device,
-    )
+
+def main(argv: Optional[List[str]] = None) -> int:
+    _configure_stdio()
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.max_frames is not None and int(args.max_frames) <= 0:
+        print(f"[ERROR] --max-frames must be a positive integer, got {args.max_frames}", file=sys.stderr)
+        return 2
+
+    source_raw = args.camera if args.camera is not None else args.source
+    source = _parse_source(source_raw)
 
     try:
-        for _ in client.run_live_stream(
-            camera_source=cam_source,
-            max_frames=args.max_frames,
-            display=not args.no_display,
-            use_cloud=use_cloud,
-            allow_demo_fallback=args.demo,
-            pre_scanned_info=best_cam,
-        ):
-            pass
+        pipeline = BiometricPipeline(
+            models_dir=args.models_dir,
+            backend=args.backend,
+            conf_threshold=args.conf,
+            min_face_px=args.min_face,
+            flip_tta=args.flip_tta,
+            max_targets=args.max_targets,
+        )
+    except (ModelMissingError, ModelIntegrityError) as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 1
+
+    cap = _open_capture(source)
+    if not cap.isOpened():
+        print(f"[ERROR] Could not open video/camera source: {source!r}", file=sys.stderr)
+        return 1
+
+    print("=" * 70)
+    print("CHRONOS-HybridNet V2 Flagship + SCRFD-10G (100% Torch-Free)")
+    print(f"  Detector  : SCRFD-10G [{pipeline.detector.backend_name}]")
+    print(f"  Estimator : Flagship V2 [{pipeline.estimator.backend_name}] | flip_tta={args.flip_tta}")
+    print(f"  Source    : {source!r} | Range-Only Conformal-90 HUD")
+    print("  Controls  : [Q]/[ESC] Quit | [R] Reset Locks")
+    print("=" * 70)
+
+    is_video_file = isinstance(source, str) and Path(source).is_file()
+    use_async = (not args.sync) and (not is_video_file) and (not args.no_display)
+    async_runner = AsyncBiometricPipeline(pipeline) if use_async else None
+
+    win_name = "CHRONOS V2 Flagship - Range-Only Biometric HUD"
+    frame_count = 0
+    fps_ema = 0.0
+    last_t = time.monotonic()
+
+    try:
+        while True:
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                break
+
+            now = time.monotonic()
+            dt = max(1e-4, now - last_t)
+            last_t = now
+            inst_fps = 1.0 / dt
+            fps_ema = inst_fps if frame_count == 0 else (0.15 * inst_fps + 0.85 * fps_ema)
+
+            if async_runner is not None:
+                async_runner.submit(frame, timestamp=now)
+                faces, infer_ms = async_runner.latest()
+            else:
+                t0 = time.perf_counter()
+                faces = pipeline.process_frame(frame, timestamp=now)
+                infer_ms = (time.perf_counter() - t0) * 1000.0
+
+            frame_count += 1
+
+            if not args.no_display:
+                rendered = draw_range_hud(
+                    frame,
+                    faces,
+                    fps=(fps_ema if args.show_fps else None),
+                    infer_ms=(infer_ms if args.show_fps else None),
+                    draw_landmarks=args.show_landmarks,
+                )
+                cv2.imshow(win_name, rendered)
+                key = cv2.waitKey(1) & 0xFF
+                if key in (ord("q"), ord("Q"), 27):
+                    break
+                if key in (ord("r"), ord("R")):
+                    if async_runner is not None:
+                        async_runner.reset_tracking()
+                    else:
+                        pipeline.reset_tracking()
+                try:
+                    if cv2.getWindowProperty(win_name, cv2.WND_PROP_VISIBLE) < 1:
+                        break
+                except Exception:
+                    pass
+
+            if args.max_frames is not None and frame_count >= int(args.max_frames):
+                break
     except KeyboardInterrupt:
-        print("\n🛑 Đã nhận tín hiệu dừng từ người dùng.")
+        pass
     finally:
-        HardwareResourceManager.release_unused_memory(force_gc=True)
-        print("✅ Đã giải phóng luồng camera và tài nguyên phần cứng an toàn.")
+        if async_runner is not None:
+            async_runner.close()
+        cap.release()
+        if not args.no_display:
+            try:
+                cv2.destroyAllWindows()
+            except Exception:
+                pass
+
+    if frame_count == 0:
+        print(f"[ERROR] Source yielded zero decodable frames: {source!r}", file=sys.stderr)
+        return 1
+
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
