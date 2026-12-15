@@ -5,6 +5,8 @@ models/*.sha256
 models/*.pt
 models/*.pth
 models/*.tmp
+models/.*.tmp.*
+models/.fetch_stage_*/
 models/.ov_cache/
 
 # Large Binary & Archive Guardrails (never commit datasets or model weights)

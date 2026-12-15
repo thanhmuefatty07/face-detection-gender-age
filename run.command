@@ -4,7 +4,16 @@
 # ==============================================================================
 set -u
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
+SOURCE="${BASH_SOURCE[0]:-$0}"
+while [ -L "$SOURCE" ]; do
+    DIR="$(cd -P "$(dirname "$SOURCE")" >/dev/null 2>&1 && pwd)"
+    TARGET="$(readlink "$SOURCE")"
+    case "$TARGET" in
+        /*) SOURCE="$TARGET" ;;
+        *) SOURCE="$DIR/$TARGET" ;;
+    esac
+done
+ROOT_DIR="$(cd -P "$(dirname "$SOURCE")" >/dev/null 2>&1 && pwd)"
 cd "$ROOT_DIR" || exit 1
 
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
@@ -24,7 +33,7 @@ if [ -x "$ROOT_DIR/.venv/bin/python" ]; then
 fi
 
 if [ -z "$PY_EXE" ]; then
-    for cand in python3.12 python3.11 python3.10 python3; do
+    for cand in python3.13 python3.12 python3.11 python3.10 python3; do
         if command -v "$cand" >/dev/null 2>&1; then
             resolved="$(command -v "$cand")"
             if "$resolved" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" >/dev/null 2>&1; then
@@ -43,7 +52,17 @@ fi
 echo "[1/3] Python Runtime: $PY_EXE"
 
 if ! "$PY_EXE" -c "import onnxruntime, cv2, numpy" >/dev/null 2>&1; then
-    echo "[2/3] Installing minimal Torch-free dependencies..."
+    if [ "$PY_EXE" != "$ROOT_DIR/.venv/bin/python" ]; then
+        echo "[2/3] Creating local virtual environment (.venv) for PEP 668 safety..."
+        if [ -e "$ROOT_DIR/.venv" ]; then
+            "$PY_EXE" -m venv --clear "$ROOT_DIR/.venv" || exit 1
+        else
+            "$PY_EXE" -m venv "$ROOT_DIR/.venv" || exit 1
+        fi
+        PY_EXE="$ROOT_DIR/.venv/bin/python"
+    fi
+    echo "[2/3] Installing minimal Torch-free dependencies into $PY_EXE..."
+    "$PY_EXE" -m pip install --upgrade pip >/dev/null 2>&1 || true
     "$PY_EXE" -m pip install -r "$ROOT_DIR/requirements.txt" || exit 1
 else
     echo "[2/3] Torch-free runtime dependencies verified."
@@ -57,4 +76,4 @@ if ! "$PY_EXE" "$ROOT_DIR/fetch_models.py" --verify-only; then
     exit 1
 fi
 
-exec "$PY_EXE" "$ROOT_DIR/run_client.py" --show-fps "$@"
+exec "$PY_EXE" "$ROOT_DIR/run_client.py" --show-fps ${1+"$@"}

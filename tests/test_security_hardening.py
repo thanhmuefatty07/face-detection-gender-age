@@ -24,10 +24,13 @@ import fetch_models
 import src.biometrics  # noqa: F401
 from src.biometrics.models import (
     MODEL_REGISTRY,
+    ModelArtifactSpec,
     ModelIntegrityError,
     ModelMissingError,
+    _is_exempt_macos_system_link,
     compute_sha256,
     is_symlink_or_junction,
+    prepare_safe_ov_cache_dir,
     resolve_verified_model,
     validate_safe_file_path,
     verify_artifact_file,
@@ -211,3 +214,217 @@ def test_fetch_models_redirect_downgrade_zip_bomb_and_dir_dest_rejected(tmp_path
     models_d.mkdir()
     (models_d / "scrfd_10g.onnx").mkdir()
     assert fetch_models.fetch_artifacts(["scrfd_10g"], models_dir=models_d, verify_only=False) == 1
+
+
+def _make_dir_link_or_patch(tmp_path: Path, link_path: Path, target_dir: Path, monkeypatch) -> None:
+    """Creates a real NTFS junction (Windows) or symlink (POSIX), falling back to monkeypatch if unprivileged."""
+    if sys.platform == "win32":
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link_path), str(target_dir)],
+            check=True,
+            capture_output=True,
+        )
+        return
+    try:
+        link_path.symlink_to(target_dir, target_is_directory=True)
+        return
+    except OSError:
+        orig_is_symlink = Path.is_symlink
+
+        def _fake(self: Path) -> bool:
+            if self == link_path:
+                return True
+            return orig_is_symlink(self)
+
+        monkeypatch.setattr(Path, "is_symlink", _fake)
+        link_path.mkdir(parents=True, exist_ok=True)
+
+
+def test_ancestor_symlink_junction_bypass_a_and_b_and_nul_root_blocked(tmp_path: Path, monkeypatch) -> None:
+    real_base = tmp_path / "real_base"
+    real_sub = real_base / "sub"
+    real_sub.mkdir(parents=True)
+    target_file = real_sub / "model.onnx"
+    target_file.write_bytes(b"payload")
+
+    link_dir = tmp_path / "ancestor_link"
+    _make_dir_link_or_patch(tmp_path, link_dir, real_base, monkeypatch)
+    nested_sub = link_dir / "sub"
+    nested_file = nested_sub / "model.onnx"
+    if not nested_file.exists():
+        nested_sub.mkdir(parents=True, exist_ok=True)
+        nested_file.write_bytes(b"payload")
+
+    # BYPASS A: allowed_root=None with symlink/junction two levels up (ancestor_link/sub/model.onnx)
+    with pytest.raises(ModelIntegrityError, match="Symlink|junction"):
+        validate_safe_file_path(nested_file, allowed_root=None, must_exist=True)
+
+    # BYPASS B: allowed_root itself lives beneath a symlink/junction ancestor (allowed_root=ancestor_link/sub)
+    with pytest.raises(ModelIntegrityError, match="Symlink|junction"):
+        validate_safe_file_path(nested_file, allowed_root=nested_sub, must_exist=True)
+
+    # fetch_models._ensure_safe_models_dir also rejects symlink/junction ancestors
+    with pytest.raises(ModelIntegrityError, match="Symlink|junction"):
+        fetch_models._ensure_safe_models_dir(nested_sub)
+
+    # NUL byte in allowed_root raises ModelIntegrityError (never raw ValueError)
+    with pytest.raises(ModelIntegrityError, match="NUL"):
+        validate_safe_file_path("model.onnx", allowed_root="models\x00evil", must_exist=False)
+
+
+def test_macos_system_mount_exemption_is_strictly_root_only(monkeypatch) -> None:
+    from src.biometrics import models as models_mod
+
+    monkeypatch.setattr(models_mod.sys, "platform", "darwin")
+    for root_mount in ("/var", "/tmp", "/etc", "/private/var", "/private/tmp", "/private/etc"):
+        assert _is_exempt_macos_system_link(Path(root_mount)) is True
+
+    # User subdirectories named var/tmp/etc are NEVER exempt!
+    for user_path in ("/Users/alice/var", "/var/folders/xx/symlink", "/tmp/evil_link", "/etc/custom"):
+        assert _is_exempt_macos_system_link(Path(user_path)) is False
+
+    monkeypatch.setattr(models_mod.sys, "platform", "linux")
+    assert _is_exempt_macos_system_link(Path("/var")) is False
+
+
+def test_ov_cache_symlink_or_readonly_disables_disk_cache(tmp_path: Path, monkeypatch) -> None:
+    models_d = tmp_path / "models"
+    models_d.mkdir()
+    outside = tmp_path / "outside_cache"
+    outside.mkdir()
+
+    ov_cache_link = models_d / ".ov_cache"
+    _make_dir_link_or_patch(tmp_path, ov_cache_link, outside, monkeypatch)
+    assert prepare_safe_ov_cache_dir(models_d, "flagship_test") is None
+
+    # Ancestor symlink/junction above models_dir and '..' in subdir_name also disable cache without writing outside
+    outside_nested = outside / "nested"
+    outside_nested.mkdir()
+    anc_link = tmp_path / "ov_anc_link"
+    _make_dir_link_or_patch(tmp_path, anc_link, outside, monkeypatch)
+    assert prepare_safe_ov_cache_dir(anc_link / "nested", "probe") is None
+    assert not (outside_nested / ".ov_cache").exists()
+    assert prepare_safe_ov_cache_dir(tmp_path / "clean_models", "../escape") is None
+
+    # Read-only / OSError on mkdir gracefully disables cache instead of crashing
+    ro_models = tmp_path / "ro_models"
+    ro_models.mkdir()
+    orig_mkdir = Path.mkdir
+
+    def _deny_mkdir(self: Path, *args, **kwargs):
+        if ".ov_cache" in self.parts:
+            raise PermissionError("read-only filesystem")
+        return orig_mkdir(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", _deny_mkdir)
+    assert prepare_safe_ov_cache_dir(ro_models, "scrfd_test") is None
+
+
+def test_fetch_models_private_ip_redirect_and_content_length_fast_fail(tmp_path: Path, monkeypatch) -> None:
+    # 1. Redirect handler blocks loopback, private, link-local, and localhost HTTPS targets
+    handler = fetch_models._HttpsOnlyRedirectHandler()
+    req = urllib.request.Request("https://huggingface.co/immich-app/buffalo_l/resolve/abc/model.onnx")
+    for ssrf_target in (
+        "https://127.0.0.1/model.onnx",
+        "https://[::1]/model.onnx",
+        "https://[::ffff:127.0.0.1]/model.onnx",
+        "https://10.0.0.1/model.onnx",
+        "https://100.64.0.1/model.onnx",
+        "https://[2002:7f00:0001::1]/model.onnx",
+        "https://2130706433/model.onnx",
+        "https://127.1/model.onnx",
+        "https://0x7f000001/model.onnx",
+        "https://0177.0.0.1/model.onnx",
+        "https://169.254.169.254/latest/meta-data",
+        "https://192.168.1.50/model.onnx",
+        "https://localhost/model.onnx",
+        "https://user:pass@93.184.216.34/model.onnx",
+        "https://2002:7f00:0001::1/model.onnx",
+    ):
+        with pytest.raises(ModelIntegrityError, match="Refusing redirect"):
+            handler.redirect_request(req, None, 302, "Found", {}, ssrf_target)
+
+    # --verify-only on a non-existent models_dir must fail closed WITHOUT creating the directory
+    missing_dir = tmp_path / "nonexistent_verify_only_dir"
+    assert fetch_models.fetch_artifacts(["scrfd_10g"], models_dir=missing_dir, verify_only=True) == 1
+    assert not missing_dir.exists()
+
+    # DNS-resolved private/loopback IP (DNS rebinding) is also blocked (hermetic mock DNS)
+    monkeypatch.setattr(
+        fetch_models.socket,
+        "getaddrinfo",
+        lambda host, port, type=0: [
+            (2, 1, 6, "", ("127.0.0.1" if host == "rebind.example.com" else "93.184.216.34", 443))
+        ],
+    )
+    with pytest.raises(ModelIntegrityError, match="Refusing redirect host"):
+        handler.redirect_request(req, None, 302, "Found", {}, "https://rebind.example.com/model.onnx")
+
+    # 2. Mismatched Content-Length header fast-fails BEFORE reading response body
+    read_called = {"flag": False}
+
+    class _FakeResp:
+        headers = {"Content-Length": "999999"}
+
+        def geturl(self) -> str:
+            return "https://huggingface.co/immich-app/buffalo_l/resolve/abc/model.onnx"
+
+        def read(self, _n: int = -1) -> bytes:
+            read_called["flag"] = True
+            return b"should-not-be-read"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+    class _FakeOpener:
+        def open(self, _req, timeout=120):
+            return _FakeResp()
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *args: _FakeOpener())
+    spec = ModelArtifactSpec(
+        key="test_art",
+        filename="test_art.onnx",
+        size_bytes=1024,
+        sha256="0" * 64,
+        source_type="https",
+        url="https://huggingface.co/immich-app/buffalo_l/resolve/abc/model.onnx",
+    )
+    dest = tmp_path / "test_art.onnx"
+    with pytest.raises(ModelIntegrityError, match="Content-Length mismatch"):
+        fetch_models._download_https_verified(spec, dest)
+    assert read_called["flag"] is False
+    assert not dest.exists()
+
+    # 3. Kaggle downloader passes timeout=600 and stages strictly inside stage_dir
+    payload = b"verified-kaggle-artifact-bytes"
+    import hashlib
+
+    sha = hashlib.sha256(payload).hexdigest()
+    k_spec = ModelArtifactSpec(
+        key="k_test",
+        filename="verified.json",
+        size_bytes=len(payload),
+        sha256=sha,
+        source_type="kaggle",
+        kaggle_dataset="owner/dataset",
+        kaggle_filename="raw.json",
+    )
+    seen_timeout = {"val": None}
+
+    def _fake_kaggle_run(cmd, env=None, capture_output=True, text=True, check=False, timeout=None):
+        seen_timeout["val"] = timeout
+        out_dir = Path(cmd[cmd.index("-p") + 1])
+        (out_dir / "raw.json").write_bytes(payload)
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(fetch_models.shutil, "which", lambda _name: "kaggle")
+    monkeypatch.setattr(fetch_models.subprocess, "run", _fake_kaggle_run)
+    k_dest = tmp_path / "verified.json"
+    fetch_models._download_kaggle_verified(k_spec, k_dest)
+    assert seen_timeout["val"] == 600
+    assert k_dest.read_bytes() == payload
+    # Zero lingering .fetch_stage_* or .tmp.* files
+    assert [p.name for p in tmp_path.iterdir()] == ["verified.json"]

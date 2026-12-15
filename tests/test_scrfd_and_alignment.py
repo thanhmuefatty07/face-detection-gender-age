@@ -77,7 +77,7 @@ def test_shape_keyed_scrfd_decoder_exact_inverse_mapping_and_sanity() -> None:
 
     # Build 9 heads in SHUFFLED order to prove decoder never depends on positional indices
     heads: dict[tuple[int, int], np.ndarray] = {}
-    for stride, grid in anchors.items():
+    for grid in anchors.values():
         n = grid.shape[0]
         heads[(n, 1)] = np.zeros((n, 1), dtype=np.float32)
         heads[(n, 4)] = np.zeros((n, 4), dtype=np.float32)
@@ -292,3 +292,127 @@ def test_real_scrfd_10g_ort_vs_openvino_f32_raw_parity() -> None:
     for key in map_ort:
         max_diff = float(np.max(np.abs(map_ort[key] - map_ov[key])))
         assert max_diff < 1e-4, f"SCRFD head {key} ORT vs OpenVINO f32 drift too large: {max_diff}"
+
+
+def test_scrfd_decoder_rejects_inf_scores_and_soft_clamps_edge_keypoints() -> None:
+    anchors = _build_anchor_centers(640)
+    orig_w, orig_h = 640, 640
+    scale = 1.0
+
+    heads: dict[tuple[int, int], np.ndarray] = {}
+    for grid in anchors.values():
+        n = grid.shape[0]
+        heads[(n, 1)] = np.zeros((n, 1), dtype=np.float32)
+        heads[(n, 4)] = np.zeros((n, 4), dtype=np.float32)
+        heads[(n, 10)] = np.zeros((n, 10), dtype=np.float32)
+
+    # 1. Non-finite +inf and NaN scores MUST be rejected
+    s16 = 16.0
+    heads[(3200, 1)][200, 0] = float("inf")
+    heads[(3200, 4)][200] = np.array([3.0, 3.0, 3.0, 3.0], dtype=np.float32)
+    heads[(3200, 10)][200] = np.array([-1.0, -1.0, 1.0, -1.0, 0.0, 0.0, -0.8, 1.2, 0.8, 1.2], dtype=np.float32)
+    heads[(3200, 1)][201, 0] = float("nan")
+    heads[(3200, 4)][201] = heads[(3200, 4)][200]
+    heads[(3200, 10)][201] = heads[(3200, 10)][200]
+
+    dets_inf = decode_scrfd_outputs(
+        list(heads.values()),
+        scale=scale,
+        orig_w=orig_w,
+        orig_h=orig_h,
+        anchor_centers=anchors,
+        conf_threshold=0.50,
+    )
+    assert dets_inf == []
+
+    # 2. Face near left border (x1=0, y1=100, x2=100, y2=220) with left eye slightly outside at x=-10
+    #    must retain x=-10 (NOT hard-clamped to 0), while extreme outlier at x=-5000 is soft-clamped!
+    idx_edge = 40 * 10 * 2 + 2  # stride 16: row=10 (y=160), col=1 (x=16)
+    cx, cy = anchors[16][idx_edge]  # cx=16, cy=160
+    heads[(3200, 1)][200, 0] = 0.0
+    heads[(3200, 1)][201, 0] = 0.0
+    heads[(3200, 1)][idx_edge, 0] = 0.90
+    # Box in 640 space: x1=max(0, 16-40)=0, y1=160-60=100, x2=16+84=100, y2=160+60=220 -> bw=100, bh=120
+    heads[(3200, 4)][idx_edge] = np.array([40.0 / s16, 60.0 / s16, 84.0 / s16, 60.0 / s16], dtype=np.float32)
+    # Left eye at x=-10 (offset -26 from cx=16), right eye at x=50 (offset +34), nose at (20, 165),
+    # left mouth at x=-5000 (extreme outlier -> soft-clamped to x1 - 0.35*120 = -42), right mouth at x=45
+    kps_edge = np.array(
+        [-26.0, -20.0, 34.0, -20.0, 4.0, 5.0, -5016.0, 30.0, 29.0, 30.0],
+        dtype=np.float32,
+    )
+    heads[(3200, 10)][idx_edge] = kps_edge / s16
+
+    dets_edge = decode_scrfd_outputs(
+        list(heads.values()),
+        scale=scale,
+        orig_w=orig_w,
+        orig_h=orig_h,
+        anchor_centers=anchors,
+        conf_threshold=0.50,
+    )
+    assert len(dets_edge) == 1
+    lms = dets_edge[0].landmarks
+    assert math.isclose(float(lms[0, 0]), -10.0, abs_tol=1e-3)  # NOT squished to 0.0
+    assert math.isclose(float(lms[3, 0]), -0.35 * 120.0, abs_tol=1e-2)  # Outlier soft-clamped cleanly
+
+
+def test_scrfd_detect_handles_grayscale_bgra_uint16_and_float_inputs() -> None:
+    det = object.__new__(SCRFDDetector)
+    det.conf_threshold = 0.50
+    det.nms_threshold = 0.40
+    det.min_face_px = 48
+    det.input_size = 640
+    det._anchor_centers = _build_anchor_centers(640)
+
+    seen_blobs: list[np.ndarray] = []
+
+    def _fake_raw(blob: np.ndarray) -> list[np.ndarray]:
+        seen_blobs.append(blob)
+        return []
+
+    det._run_raw = _fake_raw  # type: ignore[method-assign]
+
+    # 2D grayscale, 4ch BGRA, uint16, float32 [0,1] with contrast all invoke _run_raw cleanly
+    gray = np.zeros((120, 160), dtype=np.uint8)
+    gray[20:100, 30:130] = 180
+    bgra = np.zeros((120, 160, 4), dtype=np.uint8)
+    bgra[20:100, 30:130, :3] = 180
+    bgra[:, :, 3] = 255
+    u16 = np.zeros((120, 160, 3), dtype=np.uint16)
+    u16[20:100, 30:130] = 40000
+    f01 = np.zeros((120, 160, 3), dtype=np.float32)
+    f01[20:100, 30:130] = 0.7
+
+    for img in (gray, bgra, u16, f01):
+        assert det.detect(img) == []
+    assert len(seen_blobs) == 4
+    for b in seen_blobs:
+        assert b.shape == (1, 3, 640, 640) and np.all(np.isfinite(b))
+
+    # Unsupported 2-channel array returns [] fail-closed
+    assert det.detect(np.ones((120, 160, 2), dtype=np.uint8)) == []
+
+
+def test_one_euro_filter_nan_timestamp_and_60fps_teleport_snap() -> None:
+    filt = OneEuroLandmarkFilter(min_cutoff=1.4, beta=0.035)
+    base = ARCFACE_CANONICAL_224.copy()
+
+    # 1. NaN timestamp on frame 1 must not poison _t_prev
+    p0 = filt.filter(base, timestamp=float("nan"))
+    assert np.all(np.isfinite(p0))
+    assert filt._t_prev is None
+
+    # 2. Finite timestamp anchors _t_prev; subsequent NaN/+inf/-inf must NOT overwrite _t_prev
+    p1 = filt.filter(base + 1.0, timestamp=10.0)
+    assert np.all(np.isfinite(p1))
+    assert filt._t_prev == 10.0
+
+    for bad_ts in (float("nan"), float("inf"), float("-inf")):
+        p_bad = filt.filter(base + 1.5, timestamp=bad_ts)
+        assert np.all(np.isfinite(p_bad))
+        assert filt._t_prev == 10.0
+
+    # 3. 60 FPS (dt = 0.0167 < 0.02) large teleport jump (> 0.65 IOD) must snap immediately!
+    jumped = base + np.array([[220.0, 0.0]] * 5, dtype=np.float32)
+    p_snap = filt.filter(jumped, timestamp=10.0167)
+    np.testing.assert_allclose(p_snap, jumped, atol=1e-5)

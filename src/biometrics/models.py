@@ -17,9 +17,10 @@ import hashlib
 import hmac
 import os
 import stat
+import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 
 
 class ModelMissingError(FileNotFoundError):
@@ -84,16 +85,59 @@ MODEL_REGISTRY: Dict[str, ModelArtifactSpec] = {
 }
 
 
+_MACOS_SYSTEM_ROOT_SYMLINKS = frozenset(
+    {
+        "/var",
+        "/tmp",
+        "/etc",
+        "/private/var",
+        "/private/tmp",
+        "/private/etc",
+    }
+)
+
+
 def compute_sha256(path: Path, chunk_size: int = 1024 * 1024) -> str:
     """Streams a file in fixed-size chunks to compute its lowercase SHA-256 hex digest."""
+    _, digest = _stat_and_hash_file(path, expected_size=None, chunk_size=chunk_size)
+    return digest
+
+
+def _stat_and_hash_file(
+    path: Path,
+    expected_size: Optional[int] = None,
+    chunk_size: int = 1024 * 1024,
+) -> Tuple[int, str]:
+    """
+    Opens `path` ONCE, verifies via `os.fstat` that the open handle is a regular file,
+    optionally fast-fails on size mismatch, and computes its SHA-256 digest and exact
+    byte count from the same open file descriptor (zero stat/open TOCTOU).
+    """
     hasher = hashlib.sha256()
     with open(path, "rb") as handle:
+        st = os.fstat(handle.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise ModelIntegrityError(f"Model path is not a regular file: {path}")
+        if expected_size is not None and st.st_size != int(expected_size):
+            raise ModelIntegrityError(
+                f"Size mismatch for {path.name}: expected {int(expected_size):,} B, got {st.st_size:,} B."
+            )
+        total_read = 0
         while True:
             chunk = handle.read(chunk_size)
             if not chunk:
                 break
+            total_read += len(chunk)
+            if expected_size is not None and total_read > int(expected_size):
+                raise ModelIntegrityError(
+                    f"Size mismatch for {path.name}: file grew beyond expected {int(expected_size):,} B during read."
+                )
             hasher.update(chunk)
-    return hasher.hexdigest().lower()
+    if expected_size is not None and total_read != int(expected_size):
+        raise ModelIntegrityError(
+            f"Size mismatch for {path.name}: expected {int(expected_size):,} B, read {total_read:,} B."
+        )
+    return total_read, hasher.hexdigest().lower()
 
 
 def is_symlink_or_junction(path: Path) -> bool:
@@ -119,16 +163,55 @@ def is_symlink_or_junction(path: Path) -> bool:
     return False
 
 
-def _walk_relative_components_no_links(base: Path, target: Path) -> None:
-    """Checks `base` and every path component strictly below `base` for symlinks or NTFS junctions."""
-    if is_symlink_or_junction(base):
-        raise ModelIntegrityError(f"Symlink or junction directory rejected: {base}")
-    rel = target.relative_to(base)
-    cursor = base
-    for part in rel.parts:
+def _is_exempt_macos_system_link(path: Path) -> bool:
+    """Exempts ONLY macOS root system mount links (/var, /tmp, /etc and /private/*), never user subdirs."""
+    if sys.platform != "darwin":
+        return False
+    return path.as_posix() in _MACOS_SYSTEM_ROOT_SYMLINKS
+
+
+def check_no_symlinks_in_ancestors(path: Path, context: str = "model path") -> None:
+    """
+    Lexically anchors `path` without dereferencing links and rejects any symlink or
+    Windows NTFS junction at `path` or ANY of its ancestor directories.
+    """
+    raw_str = os.fspath(path)
+    if "\x00" in raw_str:
+        raise ModelIntegrityError(f"Illegal NUL byte in {context}.")
+    if ".." in Path(raw_str).parts:
+        raise ModelIntegrityError(f"Path traversal ('..') rejected in {context}: {path}")
+
+    lexical = path if path.is_absolute() else Path(os.path.abspath(raw_str))
+    parts = lexical.parts
+    if not parts:
+        return
+    cursor = Path(parts[0])
+    for part in parts[1:]:
         cursor = cursor / part
+        if _is_exempt_macos_system_link(cursor):
+            continue
         if is_symlink_or_junction(cursor):
-            raise ModelIntegrityError(f"Symlink or junction rejected inside model root: {cursor}")
+            raise ModelIntegrityError(f"Symlink or junction rejected in {context}: {cursor}")
+
+
+def prepare_safe_ov_cache_dir(models_dir: Path, subdir_name: str) -> Optional[Path]:
+    """
+    Safely prepares `<models_dir>/.ov_cache/<subdir_name>` for OpenVINO disk caching.
+    Returns `None` (disabling cache cleanly) if `models_dir`, any ancestor directory,
+    or any cache directory component is a symlink/junction, contains traversal tokens,
+    or if the filesystem is read-only / unwritable.
+    """
+    cache_root = models_dir / ".ov_cache"
+    cache_dir = cache_root / subdir_name
+    try:
+        check_no_symlinks_in_ancestors(cache_dir, context="OpenVINO cache directory")
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        check_no_symlinks_in_ancestors(cache_dir, context="OpenVINO cache directory")
+        if not cache_dir.is_dir():
+            return None
+        return cache_dir
+    except (OSError, ModelIntegrityError):
+        return None
 
 
 def validate_safe_file_path(
@@ -137,9 +220,9 @@ def validate_safe_file_path(
     must_exist: bool = True,
 ) -> Path:
     """
-    Validates that a path contains no NUL bytes, does not contain '..' traversal tokens,
-    does not escape `allowed_root`, does not traverse symlinks or Windows NTFS junctions,
-    and points to a regular file (never a directory or special device).
+    Validates that a path (and optional `allowed_root`) contains no NUL bytes, does not
+    contain '..' traversal tokens, does not escape `allowed_root`, does not traverse
+    symlinks or Windows NTFS junctions at ANY ancestor depth, and points to a regular file.
     """
     raw_str = os.fspath(path)
     if "\x00" in raw_str:
@@ -150,32 +233,23 @@ def validate_safe_file_path(
         raise ModelIntegrityError(f"Path traversal ('..') rejected: {candidate}")
 
     if allowed_root is not None:
-        root_raw = Path(os.fspath(allowed_root))
+        root_raw_str = os.fspath(allowed_root)
+        if "\x00" in root_raw_str:
+            raise ModelIntegrityError("Model allowed_root contains an illegal NUL byte.")
+        root_raw = Path(root_raw_str)
         if ".." in root_raw.parts:
             raise ModelIntegrityError(f"Path traversal ('..') rejected in allowed_root: {root_raw}")
-        if is_symlink_or_junction(root_raw):
-            raise ModelIntegrityError(f"Model directory cannot be a symlink or junction: {root_raw}")
 
-        # Lexically anchor root_raw without dereferencing symlinks so relative root + absolute candidate still works
-        root_lexical = root_raw if root_raw.is_absolute() else Path(os.path.abspath(os.fspath(root_raw)))
-        if is_symlink_or_junction(root_lexical):
-            raise ModelIntegrityError(f"Model directory cannot be a symlink or junction: {root_raw}")
-        root_resolved = root_raw.resolve()
+        # Lexically anchor root_raw without dereferencing symlinks and check EVERY ancestor
+        root_lexical = root_raw if root_raw.is_absolute() else Path(os.path.abspath(root_raw_str))
+        check_no_symlinks_in_ancestors(root_lexical, context="model directory")
+        root_resolved = root_lexical.resolve()
 
         if not candidate.is_absolute():
             candidate = root_lexical / candidate
 
-        # Walk every component below allowed_root (whether candidate matched lexical or resolved root)
-        checked_rel = False
-        for base in (root_raw, root_lexical, root_resolved):
-            try:
-                _walk_relative_components_no_links(base, candidate)
-                checked_rel = True
-                break
-            except ValueError:
-                continue
-        if not checked_rel and (is_symlink_or_junction(candidate) or is_symlink_or_junction(candidate.parent)):
-            raise ModelIntegrityError(f"Symlink or junction model path rejected: {candidate}")
+        # Check EVERY ancestor component of candidate (kills BYPASS A & BYPASS B)
+        check_no_symlinks_in_ancestors(candidate, context="model path")
 
         resolved = candidate.resolve()
         try:
@@ -185,8 +259,8 @@ def validate_safe_file_path(
                 f"Path escapes allowed model root {root_resolved}: {candidate}"
             ) from exc
     else:
-        if is_symlink_or_junction(candidate) or is_symlink_or_junction(candidate.parent):
-            raise ModelIntegrityError(f"Symlink or junction model path rejected: {candidate}")
+        # Check EVERY ancestor component of candidate even when allowed_root is None (kills BYPASS A)
+        check_no_symlinks_in_ancestors(candidate, context="model path")
         resolved = candidate.resolve()
 
     if is_symlink_or_junction(candidate) or is_symlink_or_junction(resolved):
@@ -212,23 +286,74 @@ def verify_artifact_file(
 ) -> Path:
     """
     Verifies path safety, regular-file status, optional byte length, and exact
-    SHA-256 digest using constant-time comparison.
+    SHA-256 digest on a single file handle using constant-time comparison.
     """
     resolved = validate_safe_file_path(path, allowed_root=allowed_root, must_exist=True)
-
-    actual_size = resolved.stat().st_size
-    if expected_size is not None and actual_size != int(expected_size):
-        raise ModelIntegrityError(
-            f"Size mismatch for {resolved.name}: expected {expected_size:,} B, got {actual_size:,} B."
-        )
-
-    actual_sha = compute_sha256(resolved)
+    _, actual_sha = _stat_and_hash_file(resolved, expected_size=expected_size)
     target_sha = str(expected_sha256).strip().lower()
     if not hmac.compare_digest(actual_sha, target_sha):
         raise ModelIntegrityError(
             f"SHA-256 mismatch for {resolved.name}: expected {target_sha}, got {actual_sha}."
         )
     return resolved
+
+
+def read_verified_artifact_bytes(
+    artifact_key: str,
+    model_path: Optional[str | Path] = None,
+    models_dir: Optional[str | Path] = None,
+    verify_sha256: bool = True,
+    max_bytes: int = 16 * 1024 * 1024,
+) -> Tuple[Path, bytes]:
+    """
+    Reads and verifies a small artifact (e.g. calibration JSON) from a SINGLE open file
+    handle, eliminating TOCTOU races between SHA-256 verification and content parsing.
+    """
+    if artifact_key not in MODEL_REGISTRY:
+        raise KeyError(f"Unknown model artifact key: {artifact_key!r}")
+    spec = MODEL_REGISTRY[artifact_key]
+
+    if model_path is None:
+        base_dir = Path(models_dir) if models_dir is not None else DEFAULT_MODELS_DIR
+        target_path = base_dir / spec.filename
+        allowed_root: Optional[Path] = base_dir
+    else:
+        target_path = Path(model_path)
+        allowed_root = Path(models_dir) if models_dir is not None else None
+
+    resolved = validate_safe_file_path(target_path, allowed_root=allowed_root, must_exist=True)
+    cap = spec.size_bytes if verify_sha256 else int(max_bytes)
+
+    with open(resolved, "rb") as handle:
+        st = os.fstat(handle.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise ModelIntegrityError(f"Model path is not a regular file: {resolved}")
+        if verify_sha256 and st.st_size != spec.size_bytes:
+            raise ModelIntegrityError(
+                f"Size mismatch for {resolved.name}: expected {spec.size_bytes:,} B, got {st.st_size:,} B."
+            )
+        if st.st_size > cap:
+            raise ModelIntegrityError(
+                f"Artifact {resolved.name} size ({st.st_size:,} B) exceeds maximum read limit ({cap:,} B)."
+            )
+        data = handle.read(cap + 1)
+
+    if len(data) > cap:
+        raise ModelIntegrityError(
+            f"Artifact {resolved.name} grew beyond read limit ({cap:,} B) during read."
+        )
+    if verify_sha256:
+        if len(data) != spec.size_bytes:
+            raise ModelIntegrityError(
+                f"Size mismatch for {resolved.name}: expected {spec.size_bytes:,} B, read {len(data):,} B."
+            )
+        actual_sha = hashlib.sha256(data).hexdigest().lower()
+        target_sha = spec.sha256.strip().lower()
+        if not hmac.compare_digest(actual_sha, target_sha):
+            raise ModelIntegrityError(
+                f"SHA-256 mismatch for {resolved.name}: expected {target_sha}, got {actual_sha}."
+            )
+    return resolved, data
 
 
 def resolve_verified_model(

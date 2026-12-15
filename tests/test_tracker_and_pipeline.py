@@ -30,6 +30,7 @@ from src.biometrics.geometry import ARCFACE_CANONICAL_224
 from src.biometrics.pipeline import AsyncBiometricPipeline, BiometricPipeline, draw_range_hud
 from src.biometrics.tracker import (
     ByteTracker,
+    STrack,
     TargetLocker,
     TrackDetection,
     linear_sum_assignment_np,
@@ -333,13 +334,20 @@ def test_unified_pipeline_and_range_only_hud(synthetic_face_crop_224: np.ndarray
     faces = pipe.process_frame(frame, timestamp=1.0)
     assert len(faces) == 1
     face = faces[0]
-    assert face.hud_label == "22-34y | Female 99%"
+    assert face.hud_label == "27-29y | Female 99%"
+    assert face.estimate is not None
+    assert face.estimate.age_range_tight == (27, 29)
+    assert face.estimate.age_range_90 == (22, 34)
+    assert face.estimate.hud_label("conformal90") == "22-34y | Female 99%"
+    assert face.estimate.hud_label("bracket") == "26-30y | Female 99%"
     assert "28.0" not in face.hud_label
 
     payload = face.to_dict()
     for required_key in (
+        "age_range_tight",
         "age_range_90",
         "age_range_label",
+        "age_display_mode",
         "age_bracket_23",
         "gender",
         "gender_confidence",
@@ -347,9 +355,14 @@ def test_unified_pipeline_and_range_only_hud(synthetic_face_crop_224: np.ndarray
     ):
         assert required_key in payload
 
-    hud_img = draw_range_hud(frame, faces, fps=30.0, infer_ms=42.5, draw_landmarks=True)
+    hud_img = draw_range_hud(frame, faces, fps=30.0, infer_ms=42.5, draw_landmarks=True, age_mode="tight", mirrored=True)
     assert hud_img.shape == frame.shape and hud_img.dtype == np.uint8
     assert not np.array_equal(hud_img, frame)
+
+    # Explicit conformal90 mode preserves classic Conformal-90 HUD string
+    pipe_c90 = BiometricPipeline(detector=_FakeDetector(), estimator=_FakeEstimator(), age_mode="conformal90")  # type: ignore[arg-type]
+    c90_faces = pipe_c90.process_frame(frame, timestamp=1.0)
+    assert len(c90_faces) == 1 and c90_faces[0].hud_label == "22-34y | Female 99%"
 
 
 def test_cli_unreadable_image_and_json_schema(tmp_path: Path, monkeypatch, capsys) -> None:
@@ -505,7 +518,9 @@ def test_async_pipeline_reset_is_race_free_and_drops_stale_frames(synthetic_face
             time.sleep(0.01)
         assert runner.last_error is None
         assert len(got_faces) == 1
-        assert got_faces[0].hud_label == "22-34y | Female 99%"
+        assert got_faces[0].hud_label == "27-29y | Female 99%"
+        assert got_faces[0].estimate is not None
+        assert got_faces[0].estimate.hud_label("conformal90") == "22-34y | Female 99%"
 
 
 def test_cli_video_unicode_and_run_client_error_paths(tmp_path: Path, monkeypatch, capsys) -> None:
@@ -561,3 +576,491 @@ def test_cli_video_unicode_and_run_client_error_paths(tmp_path: Path, monkeypatc
     corrupt_vid = tmp_path / "corrupt.mp4"
     corrupt_vid.write_bytes(b"corrupt-mp4-bytes")
     assert run_client.main(["--source", str(corrupt_vid), "--no-display"]) != 0
+
+
+def test_target_locker_gender_anti_jitter_hysteresis_and_pct_deadband() -> None:
+    locker = TargetLocker(
+        lock_frames=4,
+        gender_ema_alpha=0.25,
+        gender_hysteresis_logit=0.35,
+        gender_pct_hysteresis=3.0,
+    )
+
+    # 1. Oscillation around P=0.50 (within +/-0.35 logit deadband) must NOT flip gender label
+    labels = []
+    for step, logit in enumerate((0.20, -0.25, 0.15, -0.28, 0.10, -0.20, 0.18, -0.22), start=1):
+        est, _, n_obs = locker.update(track_id=1, estimate=_make_estimate(age=28.0, std=2.5, gender_logit=logit))
+        assert n_obs == step
+        labels.append(est.gender)
+        assert 0.0 < est.female_probability < 1.0
+        assert 0.5 <= est.gender_confidence <= 1.0
+    assert set(labels) == {"Female"}
+
+    # 2. HUD gender percentage deadband (+/-3%) suppresses 94% -> 96% -> 93% flicker while JSON stays raw
+    #    logit(0.94) ~= 2.7515, logit(0.96) ~= 3.178, logit(0.925) ~= 2.512
+    est0, _, _ = locker.update(track_id=2, estimate=_make_estimate(age=28.0, std=2.5, gender_logit=2.7515))
+    assert est0.hud_gender_pct == 94
+    pcts = [est0.hud_gender_pct]
+    raw_confs = [est0.gender_confidence]
+    for logit in (3.18, 2.51, 3.10, 2.55, 3.05):
+        est_k, _, _ = locker.update(track_id=2, estimate=_make_estimate(age=28.0, std=2.5, gender_logit=logit))
+        pcts.append(est_k.hud_gender_pct)
+        raw_confs.append(est_k.gender_confidence)
+    assert set(pcts) == {94}
+    assert len({round(c, 4) for c in raw_confs}) > 1  # JSON float stays live & calibrated
+
+    # Large genuine confidence rise to ~99% (>= 3% delta) updates HUD percentage cleanly
+    for _ in range(12):
+        est_hi, _, _ = locker.update(track_id=2, estimate=_make_estimate(age=28.0, std=2.5, gender_logit=5.0))
+    assert est_hi.hud_gender_pct is not None and est_hi.hud_gender_pct >= 98
+
+    # 3. Genuine persistent shift to Male (-3.2 logit x 10) flips label cleanly and refreshes HUD pct
+    for _ in range(10):
+        est_m, _, _ = locker.update(track_id=2, estimate=_make_estimate(age=28.0, std=2.5, gender_logit=-3.2))
+    assert est_m.gender == "Male"
+    assert est_m.hud_gender_pct is not None and est_m.hud_gender_pct >= 80
+
+
+def test_target_locker_age_hysteresis_all_modes_and_geometric_quality_weighting() -> None:
+    locker = TargetLocker(
+        lock_frames=4,
+        age_ema_alpha=0.16,
+        range_hysteresis_years=0.85,
+        bracket_hysteresis_years=0.50,
+    )
+
+    # 1. Bracket boundary deadband around 25.5 (22-25 vs 26-30): micro oscillations never flicker
+    init, _, _ = locker.update(track_id=1, estimate=_make_estimate(age=25.3, std=2.5, gender_logit=3.0))
+    assert init.age_bracket_23 == "22-25"
+    brackets = [init.age_bracket_23]
+    tight_ranges = [init.age_range_tight]
+    for age_val in (25.8, 25.4, 25.9, 25.3, 25.85):
+        s, _, _ = locker.update(track_id=1, estimate=_make_estimate(age=age_val, std=2.5, gender_logit=3.0))
+        brackets.append(s.age_bracket_23)
+        tight_ranges.append(s.age_range_tight)
+        assert s.age_range_tight is not None
+        assert s.age_range_tight[1] - s.age_range_tight[0] >= 2
+        assert s.age_range_90[0] <= s.age_range_tight[0] <= s.age_range_tight[1] <= s.age_range_90[1]
+    assert set(brackets) == {"22-25"}
+    assert len(set(tight_ranges)) == 1
+
+    # Genuine shift to 28.0 switches bracket cleanly to "26-30"
+    for _ in range(15):
+        s_shift, _, _ = locker.update(track_id=1, estimate=_make_estimate(age=28.0, std=2.5, gender_logit=3.0))
+    assert s_shift.age_bracket_23 == "26-30"
+
+    # 2. Geometric-only quality weighting (pose yaw=40 deg & low det_score attenuate bad frames)
+    q_frontal = TargetLocker._compute_quality_weight(det_score=0.95, pose=HeadPose(yaw=2.0, pitch=1.0, roll=0.5))
+    q_turned = TargetLocker._compute_quality_weight(det_score=0.45, pose=HeadPose(yaw=40.0, pitch=5.0, roll=2.0))
+    assert math.isclose(q_frontal, 1.0, abs_tol=1e-6)
+    assert 0.18 <= q_turned <= 0.30
+
+    for tid in (10, 11):
+        for _ in range(6):
+            locker.update(
+                track_id=tid,
+                estimate=_make_estimate(age=28.0, std=2.5, gender_logit=3.0),
+                det_score=0.95,
+                pose=HeadPose(yaw=0.0, pitch=0.0, roll=0.0),
+            )
+    s_good, _, _ = locker.update(
+        track_id=10,
+        estimate=_make_estimate(age=44.0, std=2.5, gender_logit=3.0),
+        det_score=0.95,
+        pose=HeadPose(yaw=0.0, pitch=0.0, roll=0.0),
+    )
+    s_bad, _, _ = locker.update(
+        track_id=11,
+        estimate=_make_estimate(age=44.0, std=2.5, gender_logit=3.0),
+        det_score=0.40,
+        pose=HeadPose(yaw=42.0, pitch=10.0, roll=5.0),
+    )
+    assert abs(s_bad.age_expected - 28.0) < 0.35 * abs(s_good.age_expected - 28.0)
+
+    # 3. Sharp distributions expanded by tight_min_width must preserve full hysteresis deadband (zero flicker)
+    sharp_l2 = TargetLocker(age_ema_alpha=1.0, range_hysteresis_years=0.85, tight_min_width=2)
+    seq_w2 = [sharp_l2.update(1, _make_estimate(age=a, std=2.5, gender_logit=3.0))[0].age_range_tight for a in (28.0, 28.7, 28.3, 28.7, 28.3)]
+    assert len(set(seq_w2)) == 1 and seq_w2[0] == (27, 29)
+
+    sharp_l4 = TargetLocker(age_ema_alpha=1.0, range_hysteresis_years=0.85, tight_min_width=4)
+    seq_w4 = [sharp_l4.update(1, _make_estimate(age=a, std=2.5, gender_logit=3.0))[0].age_range_tight for a in (28.0, 28.6, 28.4, 28.6, 28.4)]
+    assert len(set(seq_w4)) == 1 and seq_w4[0] == (26, 30)
+
+    # Non-finite gender_confidence on BiometricEstimate.hud_label() degrades safely instead of crashing
+    nan_conf_est = _make_estimate(age=28.0, std=2.5, gender_logit=3.0)
+    nan_conf_est.gender_confidence = float("nan")
+    nan_conf_est.hud_gender_pct = None
+    assert nan_conf_est.hud_label("conformal90").endswith("50%")
+
+
+def test_bytetracker_tier2_low_score_uses_cached_estimate_and_zero_ghost_boxes(
+    synthetic_face_crop_224: np.ndarray,
+) -> None:
+    class _Tier2Detector:
+        backend_name = "mock:scrfd-tier2"
+
+        def __init__(self) -> None:
+            self.score = 0.94
+            self.enabled = True
+            self.seen_thresholds: list[float | None] = []
+
+        def detect(
+            self,
+            image_bgr: np.ndarray,
+            conf_threshold: float | None = None,
+            max_faces: int | None = None,
+        ) -> List[FaceDetection]:
+            self.seen_thresholds.append(conf_threshold)
+            if not self.enabled:
+                return []
+            if conf_threshold is not None and self.score < conf_threshold:
+                return []
+            lms = ARCFACE_CANONICAL_224.copy() + np.array([100.0, 80.0], dtype=np.float32)
+            return [
+                FaceDetection(
+                    bbox=BoundingBox(x1=120.0, y1=100.0, x2=300.0, y2=300.0, score=self.score),
+                    landmarks=lms,
+                    score=self.score,
+                    pose=HeadPose(yaw=1.0, pitch=0.0, roll=0.0),
+                )
+            ]
+
+    class _CountingEstimator(_FakeEstimator):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def predict_batch(self, aligned_crops_bgr, flip_tta=None):
+            self.calls += 1
+            return super().predict_batch(aligned_crops_bgr, flip_tta=flip_tta)
+
+    det = _Tier2Detector()
+    est = _CountingEstimator()
+    pipe = BiometricPipeline(detector=det, estimator=est, conf_threshold=0.50)  # type: ignore[arg-type]
+
+    frame = np.full((480, 640, 3), 120, dtype=np.uint8)
+    frame[80:304, 100:324] = synthetic_face_crop_224
+
+    # 1. Build locked track over 5 high-score frames
+    for i in range(5):
+        faces = pipe.process_frame(frame, timestamp=float(i) * 0.033)
+    assert len(faces) == 1
+    tid = faces[0].track_id
+    assert faces[0].frames_observed == 5 and faces[0].is_locked is True
+    assert est.calls == 5
+
+    # 2. Brief blur lowers detector score to 0.32 (between low_thresh=0.20 and conf_threshold=0.50)
+    #    -> Tier-2 keeps track via IoU, skips Flagship estimator (0 wasted CPU!), and preserves exact frames_observed
+    det.score = 0.32
+    f_t2_1 = pipe.process_frame(frame, timestamp=0.20)
+    f_t2_2 = pipe.process_frame(frame, timestamp=0.24)
+    assert det.seen_thresholds[-1] == pytest.approx(0.20)
+    assert est.calls == 5  # ZERO Flagship calls on blurry Tier-2 frames!
+    assert len(f_t2_1) == 1 and f_t2_1[0].track_id == tid
+    assert len(f_t2_2) == 1 and f_t2_2[0].track_id == tid
+    assert f_t2_2[0].frames_observed == 5 and f_t2_2[0].is_locked is True
+
+    # 3. Face leaves camera -> immediate fail-closed [] (ZERO ghost boxes!)
+    det.enabled = False
+    assert pipe.process_frame(frame, timestamp=0.28) == []
+
+
+def test_strack_reanchors_kalman_and_ema_on_lost_recovery() -> None:
+    trk = STrack(track_id=1, bbox=(50.0, 50.0, 150.0, 150.0), score=0.95)
+    # Simulate rightward velocity then LOST for 4 frames
+    trk.predict()
+    trk.update(TrackDetection(bbox=(70.0, 50.0, 170.0, 150.0), score=0.94))
+    trk.mark_lost()
+    for _ in range(4):
+        trk.predict()
+
+    # Recover at a distant position -> bbox & Kalman must snap immediately with zero trailing lag
+    target_box = (420.0, 210.0, 540.0, 350.0)
+    trk.update(TrackDetection(bbox=target_box, score=0.92, det_index=0))
+    for got, exp in zip(trk.bbox, target_box, strict=True):
+        assert math.isclose(got, exp, abs_tol=1e-4)
+    assert np.allclose(trk.kalman.x[4:], 0.0, atol=1e-6)
+
+
+def test_live_age_mode_switching_hud_finite_guards_and_async_error_propagation(
+    synthetic_face_crop_224: np.ndarray,
+) -> None:
+    frame = np.full((480, 640, 3), 120, dtype=np.uint8)
+    frame[80:304, 100:324] = synthetic_face_crop_224
+
+    pipe = BiometricPipeline(detector=_FakeDetector(), estimator=_FakeEstimator())  # type: ignore[arg-type]
+    faces = pipe.process_frame(frame, timestamp=1.0)
+    assert len(faces) == 1
+
+    # 1. Live mode cycling across all 3 modes without resetting locks
+    for mode in ("tight", "bracket", "conformal90"):
+        rendered = draw_range_hud(frame, faces, fps=29.8, infer_ms=105.0, age_mode=mode, mirrored=True)
+        assert rendered.shape == frame.shape and not np.array_equal(rendered, frame)
+    assert pipe.locker.get_cached(faces[0].track_id) is not None
+
+    # 2. Non-finite bbox / NaN landmarks in draw_range_hud never crash
+    bad_face = faces[0]
+    nan_face = type(bad_face)(
+        track_id=99,
+        bbox=BoundingBox(x1=float("nan"), y1=10.0, x2=100.0, y2=100.0),
+        landmarks=np.full((5, 2), np.nan, dtype=np.float32),
+        score=0.9,
+        pose=HeadPose(0.0, 0.0, 0.0),
+        estimate=bad_face.estimate,
+    )
+    out_safe = draw_range_hud(frame, [nan_face], fps=float("nan"), draw_landmarks=True)
+    assert out_safe.shape == frame.shape
+
+    # 3. Frame-1 non-finite estimate in process_frame is skipped safely instead of crashing
+    class _NanEstimator(_FakeEstimator):
+        def predict_batch(self, aligned_crops_bgr, flip_tta=None):
+            bad = _make_estimate(age=28.0, std=2.5, gender_logit=3.0)
+            bad.age_expected = float("nan")
+            return [bad for _ in aligned_crops_bgr]
+
+    pipe_nan = BiometricPipeline(detector=_FakeDetector(), estimator=_NanEstimator())  # type: ignore[arg-type]
+    assert pipe_nan.process_frame(frame, timestamp=1.0) == []
+    assert pipe_nan.process_image(frame) == []
+
+    # 4. AsyncBiometricPipeline handles None / post-close submit safely & propagates/clears last_error
+    class _FlakyEstimator(_FakeEstimator):
+        should_fail = True
+
+        def predict_batch(self, aligned_crops_bgr, flip_tta=None):
+            if self.should_fail:
+                raise RuntimeError("boom-worker")
+            return super().predict_batch(aligned_crops_bgr, flip_tta=flip_tta)
+
+    flaky = _FlakyEstimator()
+    pipe_flaky = BiometricPipeline(detector=_FakeDetector(), estimator=flaky)  # type: ignore[arg-type]
+    with AsyncBiometricPipeline(pipe_flaky) as runner:
+        runner.submit(None)  # type: ignore[arg-type]
+        runner.submit(frame, timestamp=1.0)
+        deadline = time.monotonic() + 2.0
+        while runner.last_error is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert isinstance(runner.last_error, RuntimeError)
+        assert "boom-worker" in str(runner.last_error)
+
+        # Recover cleanly -> last_error clears
+        flaky.should_fail = False
+        runner.submit(frame, timestamp=2.0)
+        deadline = time.monotonic() + 2.0
+        while runner.last_error is not None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert runner.last_error is None
+    # Submit after close() must be a safe no-op
+    runner.submit(frame, timestamp=3.0)
+
+
+def test_cli_upfront_validation_nan_fps_and_overwrite_protection(tmp_path: Path, monkeypatch, capsys) -> None:
+    instantiated = {"count": 0}
+
+    def _spy_pipeline(**kwargs):
+        instantiated["count"] += 1
+        return BiometricPipeline(
+            detector=_FakeDetector(),
+            estimator=_FakeEstimator(),
+            age_mode=kwargs.get("age_mode", "tight"),
+        )  # type: ignore[arg-type]
+
+    monkeypatch.setattr(biometrics_cli, "BiometricPipeline", _spy_pipeline)
+
+    img_p = tmp_path / "face.png"
+    img = np.full((240, 320, 3), 140, dtype=np.uint8)
+    img[60:180, 80:200] = 210
+    assert cv2.imwrite(str(img_p), img)
+
+    # 1. All invalid flags & destructive outputs MUST fail BEFORE BiometricPipeline loads
+    assert biometrics_cli.main([str(img_p), "--image", str(img_p)]) == 2
+    assert biometrics_cli.main([str(img_p), "--conf", "1.5"]) == 2
+    assert biometrics_cli.main([str(img_p), "--conf", "nan"]) == 2
+    assert biometrics_cli.main([str(img_p), "--min-face", "0"]) == 2
+    assert biometrics_cli.main([str(img_p), "--max-targets", "0"]) == 2
+    assert biometrics_cli.main([str(img_p), "--max-frames", "0"]) == 2
+    assert biometrics_cli.main([str(img_p), "--output", str(img_p)]) == 2  # Same-file overwrite blocked!
+
+    # Folder input with existing regular file as --output blocked upfront
+    folder = tmp_path / "img_dir"
+    folder.mkdir()
+    assert cv2.imwrite(str(folder / "a.png"), img)
+    assert biometrics_cli.main([str(folder), "--output", str(img_p)]) == 2
+    assert biometrics_cli.main([str(folder), "--output", str(folder)]) == 2  # Same-dir overwrite blocked!
+    assert instantiated["count"] == 0  # NEVER loaded 387 MiB Flagship!
+    capsys.readouterr()
+
+    # 2. _process_video handles CAP_PROP_FPS = NaN cleanly and respects collect_frames=False
+    class _NanFpsCapture:
+        def __init__(self, _path: str) -> None:
+            self._n = 0
+
+        def isOpened(self) -> bool:
+            return True
+
+        def get(self, prop_id: int) -> float:
+            if prop_id == cv2.CAP_PROP_FPS:
+                return float("nan")
+            return 0.0
+
+        def read(self):
+            if self._n >= 2:
+                return False, None
+            self._n += 1
+            return True, img.copy()
+
+        def release(self) -> None:
+            pass
+
+    monkeypatch.setattr(biometrics_cli.cv2, "VideoCapture", _NanFpsCapture)
+    pipe = _spy_pipeline()
+    rec_json = biometrics_cli._process_video(pipe, tmp_path / "fake.mp4", collect_frames=True)
+    assert rec_json["frames_processed"] == 2
+    assert len(rec_json["frames"]) == 2
+    # Must serialize strictly under allow_nan=False
+    dumped = json.dumps(rec_json, allow_nan=False)
+    assert "NaN" not in dumped
+
+    rec_human = biometrics_cli._process_video(pipe, tmp_path / "fake.mp4", collect_frames=False)
+    assert rec_human["frames_processed"] == 2
+    assert rec_human["frames"] == []
+    assert rec_human["total_face_observations"] == 2
+
+    # 3. _read_image_bgr enforces 64 MiB fallback cap (mocked cap to keep test instant)
+    oversized = tmp_path / "oversized.png"
+    oversized.write_bytes(b"not-a-valid-png-payload-1234567890")
+    monkeypatch.setattr(biometrics_cli, "_MAX_IMAGE_FALLBACK_BYTES", 8)
+    assert biometrics_cli._read_image_bgr(oversized) is None
+
+    # 4. _write_image_bgr & _assert_safe_output_path refuse symlinks/junctions at direct AND ancestor depths
+    out_link = tmp_path / "sym_out.png"
+    monkeypatch.setattr(biometrics_cli, "is_symlink_or_junction", lambda p: p == out_link)
+    with pytest.raises(OSError, match="symlink|junction"):
+        biometrics_cli._write_image_bgr(out_link, img)
+
+    anc_link = tmp_path / "anc_sym_dir"
+    anc_nested_out = anc_link / "nested" / "out.png"
+    monkeypatch.setattr(biometrics_cli, "is_symlink_or_junction", lambda p: p == anc_link)
+    with pytest.raises(OSError, match="symlink|junction"):
+        biometrics_cli._assert_safe_output_path(anc_nested_out, is_dir_output=False)
+
+    # Benign relative parent path without symlinks remains permitted
+    monkeypatch.setattr(biometrics_cli, "is_symlink_or_junction", lambda _p: False)
+    biometrics_cli._assert_safe_output_path(tmp_path / "sub" / ".." / "clean_out.png", is_dir_output=False)
+
+
+def test_run_client_mirror_policy_ssrf_guards_and_fail_fast(tmp_path: Path, monkeypatch, capsys) -> None:
+    # 1. Auto-mirror defaults ON for live webcams (int), OFF for video files (str), overridden by flags
+    assert run_client._resolve_mirror(None, 0) is True
+    assert run_client._resolve_mirror(None, "clip.mp4") is False
+    assert run_client._resolve_mirror(False, 0) is False
+    assert run_client._resolve_mirror(True, "clip.mp4") is True
+
+    # 2. All dangerous/malformed sources & invalid flags fail fast BEFORE capture open OR model load
+    loaded = {"count": 0}
+    opened = {"count": 0}
+    monkeypatch.setattr(
+        run_client,
+        "BiometricPipeline",
+        lambda **kwargs: (loaded.__setitem__("count", loaded["count"] + 1), None)[1],
+    )
+    monkeypatch.setattr(
+        run_client,
+        "_open_capture",
+        lambda _src: (opened.__setitem__("count", opened["count"] + 1), (cv2.VideoCapture(), None))[1],
+    )
+
+    bad_sources = [
+        "-1",
+        "video.mp4\x00.txt",
+        "file:///etc/passwd",
+        "concat:a.mp4|b.mp4",
+        "subfile://offset/a.mp4",
+        "pipe:0",
+        "videotestsrc ! videoconvert ! appsink",
+        "rtsp://127.0.0.1:554/stream",
+        "http://169.254.169.254/latest/meta-data",
+        "https://example.com/live.m3u8",
+        str(tmp_path / "nonexistent_video.mp4"),
+    ]
+    for bad_src in bad_sources:
+        rc = run_client.main(["--source", bad_src, "--no-display"])
+        assert rc != 0, f"Expected non-zero exit for dangerous source {bad_src!r}"
+
+    for bad_argv in (
+        ["--source", "0", "--conf", "0.0", "--no-display"],
+        ["--source", "0", "--conf", "1.5", "--no-display"],
+        ["--source", "0", "--conf", "nan", "--no-display"],
+        ["--source", "0", "--min-face", "0", "--no-display"],
+        ["--source", "0", "--max-targets", "0", "--no-display"],
+        ["--source", "0", "--models-dir", "bad\x00dir", "--no-display"],
+    ):
+        assert run_client.main(bad_argv) == 2
+
+    assert opened["count"] == 0, "Capture must NEVER be opened before validating flags and source!"
+    assert loaded["count"] == 0, "Model must NEVER be loaded before validating flags and source!"
+    capsys.readouterr()
+
+    # 3. Network stream is explicitly allowed ONLY when --allow-network-source is set
+    assert (
+        run_client._parse_source("rtsp://cam.example.com/stream", allow_network_source=True)
+        == "rtsp://cam.example.com/stream"
+    )
+
+    # 4. run_client.main propagates AsyncBiometricPipeline.last_error with exit code 1
+    class _StubCap:
+        def isOpened(self) -> bool:
+            return True
+
+        def read(self):
+            return True, np.full((120, 160, 3), 120, dtype=np.uint8)
+
+        def release(self) -> None:
+            pass
+
+    class _ErrorAsyncRunner:
+        def __init__(self, _pipeline) -> None:
+            self.last_error = RuntimeError("worker-crash-test")
+
+        def submit(self, _frame, timestamp=None) -> None:
+            pass
+
+        def latest(self):
+            return [], 0.0
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(run_client, "_open_capture", lambda _src: (_StubCap(), None))
+    monkeypatch.setattr(
+        run_client,
+        "BiometricPipeline",
+        lambda **kwargs: BiometricPipeline(detector=_FakeDetector(), estimator=_FakeEstimator()),  # type: ignore[arg-type]
+    )
+    monkeypatch.setattr(run_client, "AsyncBiometricPipeline", _ErrorAsyncRunner)
+    monkeypatch.setattr(run_client.cv2, "namedWindow", lambda *a, **kw: None)
+    monkeypatch.setattr(run_client.cv2, "destroyAllWindows", lambda *a, **kw: None)
+    rc_err = run_client.main(["--source", "0"])
+    assert rc_err == 1
+    err_out = capsys.readouterr().err
+    assert "worker-crash-test" in err_out
+
+    # 5. Final-frame worker crash (occurs during close() after --max-frames 1) MUST also exit 1
+    class _LateErrorAsyncRunner:
+        def __init__(self, _pipeline) -> None:
+            self.last_error = None
+
+        def submit(self, _frame, timestamp=None) -> None:
+            pass
+
+        def latest(self):
+            return [], 0.0
+
+        def close(self) -> None:
+            self.last_error = RuntimeError("final-frame-worker-crash")
+
+    monkeypatch.setattr(run_client, "AsyncBiometricPipeline", _LateErrorAsyncRunner)
+    monkeypatch.setattr(run_client.cv2, "imshow", lambda *a, **kw: None)
+    monkeypatch.setattr(run_client.cv2, "waitKey", lambda *_a: -1)
+    monkeypatch.setattr(run_client.cv2, "getWindowProperty", lambda *a, **kw: 1)
+    rc_late = run_client.main(["--source", "0", "--max-frames", "1"])
+    assert rc_late == 1
+    assert "final-frame-worker-crash" in capsys.readouterr().err

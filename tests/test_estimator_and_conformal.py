@@ -25,12 +25,15 @@ from src.biometrics.conformal import (
     CONFORMAL_AGE_BANDS,
     FINE_AGE_INTERVALS,
     ConformalAgeCalibrator,
+    ConformalInterval,
+    compute_tight_age_interval,
     decode_age_bracket_23,
     get_conformal_age_band,
     get_fine_interval_for_age,
     integrate_101_to_23_brackets,
 )
-from src.biometrics.estimator import FlagshipEstimator
+from src.biometrics.estimator import FlagshipEstimator, _softmax_rows, preprocess_aligned_crops
+from src.biometrics.geometry import normalize_bgr_uint8
 from src.biometrics.models import DEFAULT_MODELS_DIR, ModelIntegrityError
 
 
@@ -252,3 +255,226 @@ def test_estimator_microbatch_chunking_preserves_order_and_handles_empty(synthet
     assert chunk_sizes == [4, 4, 2]
     ages = [r.age_expected for r in results]
     assert ages == sorted(ages) and ages[0] < ages[-1]
+
+
+def test_compute_tight_age_interval_clamping_min_width_and_fallback() -> None:
+    ages = np.arange(101, dtype=np.float64)
+    # 1. Gaussian distribution around 28 with std=3 -> compact 4-6y tight interval strictly inside Conformal-90
+    gauss = np.exp(-0.5 * ((ages - 28.0) / 3.0) ** 2)
+    gauss = (gauss / gauss.sum()).astype(np.float32)
+    conf_iv = ConformalInterval(age_lo=21, age_hi=35, label="21-35y", age_band="18-39", quantile_90=2.3205, sigma=3.0)
+    lo, hi, raw_lo, raw_hi = compute_tight_age_interval(28.0, gauss, conf_iv, lower_q=0.20, upper_q=0.80, min_width=2)
+    assert conf_iv.age_lo <= lo <= hi <= conf_iv.age_hi
+    assert 4 <= (hi - lo) <= 6
+    assert math.isclose(raw_lo, 28.0 - 0.8416 * 3.0, abs_tol=0.15)
+    assert math.isclose(raw_hi, 28.0 + 0.8416 * 3.0, abs_tol=0.15)
+
+    # 2. Sharp delta spike at age 28 -> enforces min_width=2 -> (27, 29)
+    spike = np.zeros(101, dtype=np.float32)
+    spike[28] = 1.0
+    lo_s, hi_s, _, _ = compute_tight_age_interval(28.0, spike, conf_iv, min_width=2)
+    assert (lo_s, hi_s) == (27, 29)
+
+    # 3. Boundary ages 0 and 100 respect [0, 100] and min_width=2
+    spike0 = np.zeros(101, dtype=np.float32)
+    spike0[0] = 1.0
+    c0 = ConformalInterval(age_lo=0, age_hi=5, label="0-5y", age_band="0-5", quantile_90=4.355, sigma=1.0)
+    assert compute_tight_age_interval(0.0, spike0, c0, min_width=2)[:2] == (0, 2)
+
+    spike100 = np.zeros(101, dtype=np.float32)
+    spike100[100] = 1.0
+    c100 = ConformalInterval(age_lo=94, age_hi=100, label="94-100y", age_band="75+", quantile_90=4.17, sigma=1.4)
+    assert compute_tight_age_interval(100.0, spike100, c100, min_width=2)[:2] == (98, 100)
+
+    # 4. Bimodal OOD distribution (50% at 15, 50% at 55) MUST stay clamped inside Conformal-90!
+    bimodal = np.zeros(101, dtype=np.float32)
+    bimodal[15] = 0.5
+    bimodal[55] = 0.5
+    narrow_conf = ConformalInterval(age_lo=28, age_hi=38, label="28-38y", age_band="18-39", quantile_90=2.32, sigma=2.0)
+    lo_b, hi_b, raw_lo_b, raw_hi_b = compute_tight_age_interval(35.0, bimodal, narrow_conf, min_width=2)
+    assert (lo_b, hi_b) == (28, 38)
+    assert narrow_conf.age_lo <= raw_lo_b <= raw_hi_b <= narrow_conf.age_hi
+
+    # 5. Conformal-90 narrower than min_width=2 stays clamped within Conformal-90
+    tiny_conf = ConformalInterval(age_lo=27, age_hi=28, label="27-28y", age_band="18-39", quantile_90=2.32, sigma=0.25)
+    assert compute_tight_age_interval(27.5, spike, tiny_conf, min_width=2)[:2] == (27, 28)
+
+    # 6. Safe Gaussian fallback when probs_101 is None or NaN-corrupted
+    lo_fb, hi_fb, _, _ = compute_tight_age_interval(28.0, None, conf_iv, min_width=2)
+    assert conf_iv.age_lo <= lo_fb <= hi_fb <= conf_iv.age_hi
+    assert (hi_fb - lo_fb) >= 2
+
+    nan_probs = np.full(101, np.nan, dtype=np.float32)
+    lo_nan, hi_nan, _, _ = compute_tight_age_interval(28.0, nan_probs, conf_iv, min_width=2)
+    assert (lo_nan, hi_nan) == (lo_fb, hi_fb)
+
+    # 7. Huge float64 probabilities (1e308) normalize without float64 sum overflow warnings,
+    #    and non-finite conformal_interval.sigma degrades safely to std_floor
+    import warnings
+
+    huge_probs = np.zeros(101, dtype=np.float64)
+    huge_probs[28] = 1e308
+    huge_probs[29] = 1e308
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        lo_h, hi_h, _, _ = compute_tight_age_interval(28.5, huge_probs, conf_iv, min_width=2)
+        p23_h = integrate_101_to_23_brackets(huge_probs)
+    assert not caught
+    assert (lo_h, hi_h) == (28, 30) or (lo_h, hi_h) == (27, 29)
+    assert math.isclose(float(p23_h.sum()), 1.0, abs_tol=1e-6)
+    assert math.isclose(float(p23_h[8]), 1.0, abs_tol=1e-6)
+
+    nan_sig_conf = ConformalInterval(
+        age_lo=21, age_hi=35, label="21-35y", age_band="18-39", quantile_90=2.3205, sigma=float("nan")
+    )
+    lo_ns, hi_ns, _, _ = compute_tight_age_interval(28.0, None, nan_sig_conf, min_width=2)
+    assert (lo_ns, hi_ns) == (27, 29)
+
+
+def test_conformal_rejects_boolean_json_and_filters_nonfinite_probs() -> None:
+    base_bands = {b: {"cov_90": 3.0} for b, _, _ in CONFORMAL_AGE_BANDS}
+
+    with pytest.raises(ValueError, match="bool"):
+        ConformalAgeCalibrator.from_mapping(
+            {
+                "conformal_std_floor": True,
+                "global_normalized_conformal_quantiles": {"cov_90": 3.0},
+                "per_age_band_conformal_quantiles": base_bands,
+            }
+        )
+
+    with pytest.raises(ValueError, match="bool"):
+        ConformalAgeCalibrator.from_mapping(
+            {
+                "conformal_std_floor": 0.25,
+                "global_normalized_conformal_quantiles": {"cov_90": True},
+                "per_age_band_conformal_quantiles": base_bands,
+            }
+        )
+
+    bad_bands = dict(base_bands)
+    bad_bands["18-39"] = {"cov_90": False}
+    with pytest.raises(ValueError, match="bool"):
+        ConformalAgeCalibrator.from_mapping(
+            {
+                "conformal_std_floor": 0.25,
+                "global_normalized_conformal_quantiles": {"cov_90": 3.0},
+                "per_age_band_conformal_quantiles": bad_bands,
+            }
+        )
+
+    # Non-finite and negative entries in probs_101 are sanitized cleanly
+    dirty = np.zeros(101, dtype=np.float32)
+    dirty[28] = 0.8
+    dirty[5] = -10.0
+    dirty[10] = float("nan")
+    dirty[90] = float("inf")
+    p23 = integrate_101_to_23_brackets(dirty)
+    assert np.all(np.isfinite(p23)) and np.all(p23 >= 0.0)
+    assert math.isclose(float(p23.sum()), 1.0, abs_tol=1e-6)
+    assert math.isclose(float(p23[8]), 1.0, abs_tol=1e-6)
+
+
+def test_normalize_bgr_uint8_and_softmax_nonfinite_guard() -> None:
+    # 1. Standard uint8 3-ch BGR MUST pass through bit-identically untouched (zero copy!)
+    u8 = np.arange(24 * 24 * 3, dtype=np.uint8).reshape(24, 24, 3)
+    out_u8 = normalize_bgr_uint8(u8)
+    assert out_u8 is u8
+
+    # 2. uint16 >> 8 (no whiteout to 255!)
+    u16 = np.full((32, 32, 3), 32768, dtype=np.uint16)
+    out_u16 = normalize_bgr_uint8(u16)
+    assert out_u16.dtype == np.uint8 and out_u16.shape == (32, 32, 3)
+    assert int(out_u16[0, 0, 0]) == 128
+
+    # 3. float32 [0, 1] * 255 (no blackout to 0!)
+    f01 = np.full((32, 32, 3), 0.5, dtype=np.float32)
+    out_f01 = normalize_bgr_uint8(f01)
+    assert out_f01.dtype == np.uint8 and int(out_f01[0, 0, 0]) == 128
+
+    # 4. float32 > 1 clips cleanly to [0, 255]
+    f255 = np.array([[[0.0, 128.0, 300.0]]], dtype=np.float32)
+    out_f255 = normalize_bgr_uint8(f255)
+    assert out_f255.tolist() == [[[0, 128, 255]]]
+
+    # 5. 2D grayscale -> HxWx3 BGR; 4-ch BGRA -> HxWx3 BGR
+    gray = np.full((32, 32), 90, dtype=np.uint8)
+    out_gray = normalize_bgr_uint8(gray)
+    assert out_gray.shape == (32, 32, 3) and int(out_gray[0, 0, 2]) == 90
+
+    bgra = np.full((32, 32, 4), 77, dtype=np.uint8)
+    bgra[:, :, 3] = 255
+    out_bgra = normalize_bgr_uint8(bgra)
+    assert out_bgra.shape == (32, 32, 3) and int(out_bgra[0, 0, 0]) == 77
+
+    # 6. preprocess_aligned_crops preserves mid-gray ~0.0 for uint16 & float32 [0, 1]
+    batch = preprocess_aligned_crops([u16, f01, gray, bgra], input_size=224)
+    assert batch.shape == (4, 3, 224, 224) and batch.dtype == np.float32
+    assert abs(float(batch[0].mean())) < 0.02
+    assert abs(float(batch[1].mean())) < 0.02
+
+    # 7. _softmax_rows guards non-finite logits per row
+    logits = np.array([[1.0, 2.0, 3.0], [1.0, float("nan"), 2.0], [float("inf"), 0.0, 0.0]], dtype=np.float32)
+    probs = _softmax_rows(logits)
+    assert np.all(np.isfinite(probs))
+    np.testing.assert_allclose(probs.sum(axis=-1), np.ones(3, dtype=np.float32), atol=1e-5)
+    np.testing.assert_allclose(probs[1], np.full(3, 1.0 / 3.0, dtype=np.float32), atol=1e-5)
+    np.testing.assert_allclose(probs[2], np.full(3, 1.0 / 3.0, dtype=np.float32), atol=1e-5)
+
+
+def test_flagship_auto_backend_apple_silicon_vs_x86_policy(monkeypatch, tmp_path) -> None:
+    import os
+    import platform
+
+    from src.biometrics import estimator as est_mod
+
+    fake_onnx = tmp_path / "chronos_v2_flagship.onnx"
+    fake_onnx.write_bytes(b"mock-onnx")
+    fake_cal = tmp_path / "chronos_v2_flagship_calibration.json"
+    fake_cal.write_text(
+        '{"conformal_std_floor": 0.25, '
+        '"global_normalized_conformal_quantiles": {"cov_90": 3.17}, '
+        '"per_age_band_conformal_quantiles": {'
+        '"0-5": {"cov_90": 4.35}, "6-17": {"cov_90": 3.89}, "18-39": {"cov_90": 2.32}, '
+        '"40-64": {"cov_90": 3.12}, "65-74": {"cov_90": 4.57}, "75+": {"cov_90": 4.17}}}',
+        encoding="utf-8",
+    )
+
+    chosen: list[str] = []
+    monkeypatch.setattr(FlagshipEstimator, "_has_ort_gpu_provider", staticmethod(lambda: False))
+    monkeypatch.setattr(
+        FlagshipEstimator,
+        "_init_onnxruntime",
+        lambda self: (chosen.append("ort"), setattr(self, "backend_name", "onnxruntime:CPUExecutionProvider")),
+    )
+    monkeypatch.setattr(
+        FlagshipEstimator,
+        "_init_openvino",
+        lambda self: (chosen.append("ov"), setattr(self, "backend_name", "openvino:CPU:f32")),
+    )
+
+    # 1. Apple Silicon (macOS arm64) -> ORT CPU with num_threads=min(6, cpu_count), never OpenVINO / CoreML
+    monkeypatch.setattr(est_mod.sys, "platform", "darwin")
+    monkeypatch.setattr(platform, "machine", lambda: "arm64")
+    monkeypatch.setattr(os, "cpu_count", lambda: 10)
+    est_mac = FlagshipEstimator(
+        model_path=fake_onnx,
+        calibration_path=fake_cal,
+        backend="auto",
+        verify_sha256=False,
+    )
+    assert chosen[-1] == "ort"
+    assert est_mac._num_threads == 6
+
+    # 2. Windows x86 -> OpenVINO CPU f32 with num_threads=min(4, cpu_count)
+    monkeypatch.setattr(est_mod.sys, "platform", "win32")
+    monkeypatch.setattr(platform, "machine", lambda: "AMD64")
+    monkeypatch.setattr(os, "cpu_count", lambda: 8)
+    est_win = FlagshipEstimator(
+        model_path=fake_onnx,
+        calibration_path=fake_cal,
+        backend="auto",
+        verify_sha256=False,
+    )
+    assert chosen[-1] == "ov"
+    assert est_win._num_threads == 4

@@ -23,8 +23,13 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 
-from .geometry import estimate_head_pose
-from .models import MODEL_REGISTRY, compute_sha256, resolve_verified_model
+from .geometry import estimate_head_pose, normalize_bgr_uint8
+from .models import (
+    MODEL_REGISTRY,
+    compute_sha256,
+    prepare_safe_ov_cache_dir,
+    resolve_verified_model,
+)
 from .types import BoundingBox, FaceDetection
 
 SCRFD_INPUT_SIZE: int = 640
@@ -188,7 +193,7 @@ def decode_scrfd_outputs(
             continue
 
         scores = heads[1].reshape(-1)
-        keep_mask = scores >= float(conf_threshold)
+        keep_mask = np.isfinite(scores) & (scores >= float(conf_threshold))
         if not np.any(keep_mask):
             continue
 
@@ -197,14 +202,33 @@ def decode_scrfd_outputs(
         bbox_d = heads[4][keep_mask] * float(stride)  # (K, 4) -> l, t, r, b
         kps_d = heads[10][keep_mask] * float(stride)  # (K, 10) -> 5x(dx, dy)
 
+        finite_geom = np.all(np.isfinite(bbox_d), axis=1) & np.all(np.isfinite(kps_d), axis=1)
+        if not np.all(finite_geom):
+            centers = centers[finite_geom]
+            pos_scores = pos_scores[finite_geom]
+            bbox_d = bbox_d[finite_geom]
+            kps_d = kps_d[finite_geom]
+            if pos_scores.size == 0:
+                continue
+
         x1 = np.clip((centers[:, 0] - bbox_d[:, 0]) * inv_scale, 0.0, float(orig_w))
         y1 = np.clip((centers[:, 1] - bbox_d[:, 1]) * inv_scale, 0.0, float(orig_h))
         x2 = np.clip((centers[:, 0] + bbox_d[:, 2]) * inv_scale, 0.0, float(orig_w))
         y2 = np.clip((centers[:, 1] + bbox_d[:, 3]) * inv_scale, 0.0, float(orig_h))
 
-        kps_xy = kps_d.reshape(-1, 5, 2) + centers[:, None, :]
-        kps_xy[:, :, 0] = np.clip(kps_xy[:, :, 0] * inv_scale, 0.0, float(orig_w))
-        kps_xy[:, :, 1] = np.clip(kps_xy[:, :, 1] * inv_scale, 0.0, float(orig_h))
+        # Soft-clamp keypoints to expanded bbox margin (+/- 0.35 * max(bw, bh)) so edge faces
+        # retain undistorted similarity geometry while extreme outlier predictions stay bounded.
+        bw = np.maximum(1.0, x2 - x1)
+        bh = np.maximum(1.0, y2 - y1)
+        margin = 0.35 * np.maximum(bw, bh)
+        kp_x_lo = (x1 - margin)[:, None]
+        kp_x_hi = (x2 + margin)[:, None]
+        kp_y_lo = (y1 - margin)[:, None]
+        kp_y_hi = (y2 + margin)[:, None]
+
+        kps_xy = (kps_d.reshape(-1, 5, 2) + centers[:, None, :]) * inv_scale
+        kps_xy[:, :, 0] = np.clip(kps_xy[:, :, 0], kp_x_lo, kp_x_hi)
+        kps_xy[:, :, 1] = np.clip(kps_xy[:, :, 1], kp_y_lo, kp_y_hi)
 
         all_boxes.append(np.stack([x1, y1, x2, y2], axis=-1))
         all_scores.append(pos_scores)
@@ -349,9 +373,9 @@ class SCRFDDetector:
             f"scrfd_10g|{self._model_sha256}|f32|{ov_ver}|{self.input_size}".encode("utf-8"),
             digest_size=8,
         ).hexdigest()
-        cache_dir = self.model_path.parent / ".ov_cache" / f"scrfd_{cache_key}"
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        core.set_property({"CACHE_DIR": str(cache_dir)})
+        cache_dir = prepare_safe_ov_cache_dir(self.model_path.parent, f"scrfd_{cache_key}")
+        if cache_dir is not None:
+            core.set_property({"CACHE_DIR": str(cache_dir)})
 
         ov_model = core.read_model(str(self.model_path))
         ov_model.reshape([1, 3, self.input_size, self.input_size])
@@ -388,15 +412,16 @@ class SCRFDDetector:
         """
         if image_bgr is None or not isinstance(image_bgr, np.ndarray) or image_bgr.size == 0:
             return []
-        if image_bgr.ndim != 3 or image_bgr.shape[2] < 3:
+        if image_bgr.ndim not in (2, 3):
             return []
         orig_h, orig_w = int(image_bgr.shape[0]), int(image_bgr.shape[1])
         if orig_h < 20 or orig_w < 20:
             return []
 
-        bgr = image_bgr[:, :, :3]
-        if bgr.dtype != np.uint8:
-            bgr = np.clip(bgr, 0, 255).astype(np.uint8)
+        try:
+            bgr = normalize_bgr_uint8(image_bgr)
+        except ValueError:
+            return []
 
         # Fast-reject constant/blank frames (variance == 0)
         if int(bgr.max()) - int(bgr.min()) < 4:

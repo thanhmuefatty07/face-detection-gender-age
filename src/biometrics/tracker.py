@@ -19,8 +19,16 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 import numpy as np
 
-from .conformal import ConformalAgeCalibrator, decode_age_bracket_23
-from .types import BiometricEstimate
+from .conformal import (
+    FINE_AGE_INTERVALS,
+    ConformalAgeCalibrator,
+    ConformalInterval,
+    _enforce_min_width,
+    _round_half_up_int,
+    compute_tight_age_interval,
+    decode_age_bracket_23,
+)
+from .types import VALID_AGE_DISPLAY_MODES, BiometricEstimate, HeadPose
 
 # Default verified Flagship V2 (p4) 1D pred_age-band Conformal-90 quantiles
 # used as fallback only when TargetLocker is instantiated standalone without a calibrator.
@@ -223,24 +231,39 @@ class STrack:
         self.last_det_index = -1
 
     def update(self, det: TrackDetection) -> None:
-        self.kalman.update(det.bbox)
-        kf_x1, kf_y1, kf_x2, kf_y2 = self.kalman.current_bbox
-        meas_cx = 0.5 * (kf_x1 + kf_x2)
-        meas_cy = 0.5 * (kf_y1 + kf_y2)
-        meas_w = max(1.0, kf_x2 - kf_x1)
-        meas_h = max(1.0, kf_y2 - kf_y1)
+        was_lost = (self.state == TrackState.LOST) or (self.time_since_update > 1)
+        if was_lost:
+            x1, y1, x2, y2 = float(det.bbox[0]), float(det.bbox[1]), float(det.bbox[2]), float(det.bbox[3])
+            if x2 < x1:
+                x1, x2 = x2, x1
+            if y2 < y1:
+                y1, y2 = y2, y1
+            reanchored = (x1, y1, x2, y2)
+            self.kalman = KalmanBoxTracker(reanchored)
+            self._ema_cx = 0.5 * (x1 + x2)
+            self._ema_cy = 0.5 * (y1 + y2)
+            self._ema_w = max(1.0, x2 - x1)
+            self._ema_h = max(1.0, y2 - y1)
+            self.bbox = reanchored
+        else:
+            self.kalman.update(det.bbox)
+            kf_x1, kf_y1, kf_x2, kf_y2 = self.kalman.current_bbox
+            meas_cx = 0.5 * (kf_x1 + kf_x2)
+            meas_cy = 0.5 * (kf_y1 + kf_y2)
+            meas_w = max(1.0, kf_x2 - kf_x1)
+            meas_h = max(1.0, kf_y2 - kf_y1)
 
-        self._ema_cx = 0.65 * meas_cx + 0.35 * self._ema_cx
-        self._ema_cy = 0.65 * meas_cy + 0.35 * self._ema_cy
-        self._ema_w = 0.45 * meas_w + 0.55 * self._ema_w
-        self._ema_h = 0.45 * meas_h + 0.55 * self._ema_h
+            self._ema_cx = 0.65 * meas_cx + 0.35 * self._ema_cx
+            self._ema_cy = 0.65 * meas_cy + 0.35 * self._ema_cy
+            self._ema_w = 0.45 * meas_w + 0.55 * self._ema_w
+            self._ema_h = 0.45 * meas_h + 0.55 * self._ema_h
 
-        self.bbox = (
-            float(self._ema_cx - 0.5 * self._ema_w),
-            float(self._ema_cy - 0.5 * self._ema_h),
-            float(self._ema_cx + 0.5 * self._ema_w),
-            float(self._ema_cy + 0.5 * self._ema_h),
-        )
+            self.bbox = (
+                float(self._ema_cx - 0.5 * self._ema_w),
+                float(self._ema_cy - 0.5 * self._ema_h),
+                float(self._ema_cx + 0.5 * self._ema_w),
+                float(self._ema_cy + 0.5 * self._ema_h),
+            )
         self.score = float(det.score)
         self.state = TrackState.TRACKED
         self.hits += 1
@@ -418,7 +441,7 @@ class ByteTracker:
                             assign_cost[r_i, c_i] = 0.70 * cost_m1[r_i, c_i] + 0.30 * reid_m1[r_i, c_i]
 
             row_ind, col_ind = linear_sum_assignment_np(assign_cost)
-            for r, c in zip(row_ind.tolist(), col_ind.tolist()):
+            for r, c in zip(row_ind.tolist(), col_ind.tolist(), strict=True):
                 if cost_m1[r, c] <= 0.80:
                     if (
                         reid_m1 is not None
@@ -441,7 +464,7 @@ class ByteTracker:
         matched_t2: Set[int] = set()
         if cost_m2.size > 0:
             row_ind, col_ind = linear_sum_assignment_np(cost_m2)
-            for r, c in zip(row_ind.tolist(), col_ind.tolist()):
+            for r, c in zip(row_ind.tolist(), col_ind.tolist(), strict=True):
                 if cost_m2[r, c] <= 0.70:
                     unmatched_t1[r].update(dets_low[c])
                     active_tracks.append(unmatched_t1[r])
@@ -479,7 +502,7 @@ class ByteTracker:
             matched_lost: Set[int] = set()
             matched_det: Set[int] = set()
             row_ind, col_ind = linear_sum_assignment_np(assign_lost)
-            for r, c in zip(row_ind.tolist(), col_ind.tolist()):
+            for r, c in zip(row_ind.tolist(), col_ind.tolist(), strict=True):
                 has_reid = self.lost_tracks[r].reid_feat is not None and unmatched_high[c].reid_feat is not None
                 if has_reid:
                     fused = 0.50 * float(cost_iou[r, c]) + 0.50 * float(cost_reid[r, c])
@@ -547,32 +570,45 @@ class _LockerTrackState:
     gender_log_odds: float
     range_lo: int
     range_hi: int
+    tight_lo: int
+    tight_hi: int
+    bracket_idx: int
+    bracket_name: str
+    gender_label: str
+    display_gender_pct: int
     frames_observed: int
     last_reid: np.ndarray
     last_probs_101: Optional[np.ndarray]
+    last_estimate: Optional[BiometricEstimate] = None
 
 
 class TargetLocker:
     """
-    Temporal stabilizer producing flicker-free **range-only** Conformal-90 HUD labels
-    (`22-34y | Female 99%`) across live video frames:
-      - EMA smoothing on expected age and raw aleatoric std (zero std inflation).
-      - Conformal-90 interval with ±0.6y boundary hysteresis deadband so range endpoints
-        do not jitter frame-to-frame.
-      - Calibration-preserving unit-gain EMA on gender log-odds (`alpha=0.25`, `[-6, 6]`),
-        suppressing single-frame glitches without inflating uncertain probabilities.
+    Temporal stabilizer producing flicker-free **range-only** age & gender HUD labels
+    (`25-30y | Female 99%`) across live video frames:
+      - Geometric-only quality weighting (`pose` + `det_score`, zero brightness/color bias)
+        scaling unit-gain EMA smoothing on age, aleatoric std, and calibrated gender log-odds.
+      - Independent boundary hysteresis across ALL 3 age modes (`tight` 60% [P20, P80],
+        `conformal90`, and 23 fixed `bracket`s) with post-latch `min_width` & Conformal-90 clamping.
+      - Dual gender anti-jitter: discrete label hysteresis (`±0.35` logit) + HUD percentage
+        deadband (`±3%`), preserving raw calibrated `female_probability` & `gender_confidence`.
     """
 
     def __init__(
         self,
         calibrator: Optional[ConformalAgeCalibrator] = None,
-        age_ema_alpha: float = 0.25,
-        std_ema_alpha: float = 0.20,
+        age_ema_alpha: float = 0.16,
+        std_ema_alpha: float = 0.14,
         gender_ema_alpha: Optional[float] = None,
         gender_log_odds_bound: float = 6.0,
-        range_hysteresis_years: float = 0.60,
+        range_hysteresis_years: float = 0.85,
         lock_frames: int = 5,
         *,
+        bracket_hysteresis_years: float = 0.50,
+        gender_hysteresis_logit: float = 0.35,
+        gender_pct_hysteresis: float = 3.0,
+        tight_min_width: int = 2,
+        age_display_mode: str = "tight",
         gender_decay: Optional[float] = None,
     ) -> None:
         self.calibrator = calibrator or ConformalAgeCalibrator(
@@ -582,6 +618,7 @@ class TargetLocker:
         )
         if gender_ema_alpha is not None and gender_decay is not None:
             raise ValueError("Specify either 'gender_ema_alpha' or deprecated 'gender_decay', not both.")
+
         raw_age_alpha = float(age_ema_alpha)
         raw_std_alpha = float(std_ema_alpha)
         if gender_decay is not None:
@@ -590,31 +627,95 @@ class TargetLocker:
                 raise ValueError(f"gender_decay must be finite; got {gender_decay!r}")
             raw_gender_alpha = 1.0 - raw_gender_decay
         else:
-            raw_gender_alpha = 0.25 if gender_ema_alpha is None else float(gender_ema_alpha)
+            raw_gender_alpha = 0.18 if gender_ema_alpha is None else float(gender_ema_alpha)
         raw_bound = float(gender_log_odds_bound)
         raw_hyst = float(range_hysteresis_years)
+        raw_bracket_hyst = float(bracket_hysteresis_years)
+        raw_gender_hyst = float(gender_hysteresis_logit)
+        raw_pct_hyst = float(gender_pct_hysteresis)
         raw_lock = float(lock_frames)
+        raw_min_w = float(tight_min_width)
+
         if isinstance(lock_frames, bool) or not math.isfinite(raw_lock) or not raw_lock.is_integer():
             raise ValueError(f"lock_frames must be a finite integer; got {lock_frames!r}")
+        if (
+            isinstance(tight_min_width, bool)
+            or not math.isfinite(raw_min_w)
+            or not raw_min_w.is_integer()
+            or int(raw_min_w) < 0
+        ):
+            raise ValueError(f"tight_min_width must be a non-negative integer; got {tight_min_width!r}")
         if not (
             math.isfinite(raw_age_alpha)
             and math.isfinite(raw_std_alpha)
             and math.isfinite(raw_gender_alpha)
             and math.isfinite(raw_bound)
             and math.isfinite(raw_hyst)
+            and math.isfinite(raw_bracket_hyst)
+            and math.isfinite(raw_gender_hyst)
+            and math.isfinite(raw_pct_hyst)
         ):
             raise ValueError(
                 f"TargetLocker numeric parameters must be finite; got age={raw_age_alpha!r}, "
-                f"std={raw_std_alpha!r}, gender={raw_gender_alpha!r}, "
-                f"bound={raw_bound!r}, hysteresis={raw_hyst!r}"
+                f"std={raw_std_alpha!r}, gender={raw_gender_alpha!r}, bound={raw_bound!r}, "
+                f"hysteresis={raw_hyst!r}, bracket_hyst={raw_bracket_hyst!r}, "
+                f"gender_hyst={raw_gender_hyst!r}, pct_hyst={raw_pct_hyst!r}"
             )
+        mode_norm = str(age_display_mode).strip().lower()
+        if mode_norm not in VALID_AGE_DISPLAY_MODES:
+            raise ValueError(
+                f"Unsupported age_display_mode {age_display_mode!r}; expected one of {VALID_AGE_DISPLAY_MODES}."
+            )
+
         self.age_ema_alpha = float(np.clip(raw_age_alpha, 0.05, 1.0))
         self.std_ema_alpha = float(np.clip(raw_std_alpha, 0.05, 1.0))
         self.gender_ema_alpha = float(np.clip(raw_gender_alpha, 0.05, 1.0))
         self.gender_log_odds_bound = float(max(1.0, raw_bound))
         self.range_hysteresis_years = float(max(0.0, raw_hyst))
+        self.bracket_hysteresis_years = float(max(0.0, raw_bracket_hyst))
+        self.gender_hysteresis_logit = float(max(0.0, raw_gender_hyst))
+        self.gender_pct_hysteresis = float(max(0.0, raw_pct_hyst))
+        self.tight_min_width = int(raw_min_w)
+        self.age_display_mode = mode_norm
         self.lock_frames = int(max(1, int(raw_lock)))
         self._states: Dict[int, _LockerTrackState] = {}
+
+    @staticmethod
+    def _compute_quality_weight(
+        det_score: Optional[float] = None,
+        pose: Optional[HeadPose] = None,
+    ) -> float:
+        """
+        Computes a strictly geometric quality factor `q in [0.18, 1.0]` solely from
+        detector confidence (`det_score`) and 5-point head pose (`yaw`, `pitch`, `roll`).
+        Uses ZERO brightness, color, or contrast heuristics (Fitzpatrick I-VI neutral).
+        """
+        if det_score is None and pose is None:
+            return 1.0
+
+        q_det = 1.0
+        if det_score is not None:
+            s = float(det_score)
+            if not math.isfinite(s):
+                q_det = 0.20
+            else:
+                q_det = float(np.clip(0.25 + 0.75 * (s - 0.35) / 0.45, 0.20, 1.0))
+
+        q_pose = 1.0
+        if pose is not None:
+            yaw = abs(float(pose.yaw))
+            pitch = abs(float(pose.pitch))
+            roll = abs(float(pose.roll))
+            if not (math.isfinite(yaw) and math.isfinite(pitch) and math.isfinite(roll)):
+                q_pose = 0.25
+            else:
+                yaw_excess = max(0.0, yaw - 12.0) / 33.0
+                pitch_excess = max(0.0, pitch - 12.0) / 28.0
+                roll_excess = max(0.0, roll - 15.0) / 35.0
+                pose_pen = max(yaw_excess, pitch_excess, 0.7 * roll_excess)
+                q_pose = float(np.clip(1.0 - 0.80 * pose_pen, 0.20, 1.0))
+
+        return float(np.clip(q_det * q_pose, 0.18, 1.0))
 
     @staticmethod
     def _sanitize_probs_101(probs: Optional[np.ndarray]) -> Optional[np.ndarray]:
@@ -642,11 +743,29 @@ class TargetLocker:
         self._states.clear()
 
     def prune_inactive(self, active_track_ids: Iterable[int]) -> None:
-        active = set(int(tid) for tid in active_track_ids)
+        active = {int(tid) for tid in active_track_ids}
         for tid in [k for k in self._states if k not in active]:
             self._states.pop(tid, None)
 
-    def update(self, track_id: int, estimate: BiometricEstimate) -> Tuple[BiometricEstimate, bool, int]:
+    def get_cached(self, track_id: int) -> Optional[Tuple[BiometricEstimate, bool, int]]:
+        """
+        Read-only lookup returning `(smoothed_estimate, is_locked, frames_observed)` for an
+        existing track without modifying EMA state or incrementing `frames_observed`.
+        Used for ByteTrack Tier-2 IoU-matched tracks under brief detector score dips.
+        """
+        state = self._states.get(int(track_id))
+        if state is None or state.last_estimate is None:
+            return None
+        is_locked = state.frames_observed >= self.lock_frames
+        return state.last_estimate, is_locked, state.frames_observed
+
+    def update(
+        self,
+        track_id: int,
+        estimate: BiometricEstimate,
+        det_score: Optional[float] = None,
+        pose: Optional[HeadPose] = None,
+    ) -> Tuple[BiometricEstimate, bool, int]:
         """
         Smooths `estimate` temporally for `track_id` and returns:
             (smoothed_estimate, is_locked, frames_observed)
@@ -668,29 +787,62 @@ class TargetLocker:
             init_lo = float(
                 np.clip(g_logit_val, -self.gender_log_odds_bound, self.gender_log_odds_bound)
             )
+            clean_probs = self._sanitize_probs_101(estimate.age_probs_101)
+            clean_reid = self._sanitize_reid(estimate.reid_embedding)
+
             conf_iv = self.calibrator.predict_interval(
                 pred_age=age_clamped,
                 aleatoric_std=std_clamped,
             )
-            clean_reid = self._sanitize_reid(estimate.reid_embedding)
+            tight_lo, tight_hi, _, _ = compute_tight_age_interval(
+                expected_age=age_clamped,
+                probs_101=clean_probs,
+                conformal_interval=conf_iv,
+                min_width=self.tight_min_width,
+            )
+            bracket_name, bracket_idx, bracket_conf, probs_23 = decode_age_bracket_23(
+                expected_age=age_clamped,
+                probs_101=clean_probs,
+            )
+            p_female = float(1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, init_lo)))))
+            gender_label = "Female" if init_lo >= 0.0 else "Male"
+            gender_conf = max(0.5, p_female if gender_label == "Female" else (1.0 - p_female))
+            display_pct = max(50, min(100, _round_half_up_int(gender_conf * 100.0)))
+
             state = _LockerTrackState(
                 age_ema=age_clamped,
                 std_ema=std_clamped,
                 gender_log_odds=init_lo,
                 range_lo=conf_iv.age_lo,
                 range_hi=conf_iv.age_hi,
+                tight_lo=tight_lo,
+                tight_hi=tight_hi,
+                bracket_idx=bracket_idx,
+                bracket_name=bracket_name,
+                gender_label=gender_label,
+                display_gender_pct=display_pct,
                 frames_observed=1,
                 last_reid=(clean_reid if clean_reid is not None else np.zeros(128, dtype=np.float32)),
-                last_probs_101=self._sanitize_probs_101(estimate.age_probs_101),
+                last_probs_101=clean_probs,
             )
             self._states[tid] = state
         else:
             state = self._states[tid]
-            if all_finite:
+            if not all_finite:
+                if state.last_estimate is not None:
+                    return state.last_estimate, (state.frames_observed >= self.lock_frames), state.frames_observed
+                conf_iv = self.calibrator.predict_interval(pred_age=state.age_ema, aleatoric_std=state.std_ema)
+                _, _, _, probs_23 = decode_age_bracket_23(expected_age=state.age_ema, probs_101=state.last_probs_101)
+                bracket_conf = float(probs_23[state.bracket_idx])
+                p_female = float(1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, state.gender_log_odds)))))
+                gender_conf = max(0.5, p_female if state.gender_label == "Female" else (1.0 - p_female))
+            else:
                 state.frames_observed += 1
-                a_age = max(self.age_ema_alpha, 1.0 / float(state.frames_observed))
-                a_std = max(self.std_ema_alpha, 1.0 / float(state.frames_observed))
-                a_g = max(self.gender_ema_alpha, 1.0 / float(state.frames_observed))
+                q = self._compute_quality_weight(det_score=det_score, pose=pose)
+                a_age = min(1.0, max(self.age_ema_alpha, 1.0 / float(state.frames_observed)) * q)
+                a_std = min(1.0, max(self.std_ema_alpha, 1.0 / float(state.frames_observed)) * q)
+                a_g = min(1.0, max(self.gender_ema_alpha, 1.0 / float(state.frames_observed)) * q)
+
                 age_clamped = float(np.clip(age_val, 0.0, 100.0))
                 std_clamped = float(np.clip(std_val, self.calibrator.std_floor, 25.0))
                 g_logit_clipped = float(
@@ -722,13 +874,15 @@ class TargetLocker:
                         blended = a_age * clean_probs + (1.0 - a_age) * state.last_probs_101
                         state.last_probs_101 = (blended / max(float(np.sum(blended)), 1e-12)).astype(np.float32)
 
+                # Single Conformal-90 prediction per update
                 conf_iv = self.calibrator.predict_interval(
                     pred_age=state.age_ema,
                     aleatoric_std=state.std_ema,
                 )
-                # Apply deadband hysteresis to range endpoints so live HUD never flickers by +/-1y
-                raw_lo_f = state.age_ema - conf_iv.quantile_90 * conf_iv.sigma
-                raw_hi_f = state.age_ema + conf_iv.quantile_90 * conf_iv.sigma
+
+                # 1. Conformal-90 boundary deadband hysteresis
+                raw_lo_f = max(0.0, min(100.0, state.age_ema - conf_iv.quantile_90 * conf_iv.sigma))
+                raw_hi_f = max(raw_lo_f, min(100.0, state.age_ema + conf_iv.quantile_90 * conf_iv.sigma))
                 if abs(raw_lo_f - float(state.range_lo)) >= (0.5 + self.range_hysteresis_years):
                     state.range_lo = conf_iv.age_lo
                 if abs(raw_hi_f - float(state.range_hi)) >= (0.5 + self.range_hysteresis_years):
@@ -736,32 +890,93 @@ class TargetLocker:
                 if state.range_hi < state.range_lo:
                     state.range_lo, state.range_hi = conf_iv.age_lo, conf_iv.age_hi
 
-        conf_now = self.calibrator.predict_interval(pred_age=state.age_ema, aleatoric_std=state.std_ema)
-        bracket_name, bracket_idx, bracket_conf, probs_23 = decode_age_bracket_23(
-            expected_age=state.age_ema,
-            probs_101=state.last_probs_101,
-        )
-        p_female = float(1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, state.gender_log_odds)))))
-        gender = "Female" if p_female >= 0.5 else "Male"
-        gender_conf = p_female if gender == "Female" else (1.0 - p_female)
+                # 2. Tight 60% ([P20, P80]) boundary deadband hysteresis + post-latch clamping & min_width
+                c_lo, c_hi = state.range_lo, state.range_hi
+                latched_conf_iv = ConformalInterval(
+                    age_lo=c_lo,
+                    age_hi=c_hi,
+                    label=f"{c_lo}-{c_hi}y",
+                    age_band=conf_iv.age_band,
+                    quantile_90=conf_iv.quantile_90,
+                    sigma=conf_iv.sigma,
+                )
+                cand_t_lo, cand_t_hi, raw_t_lo, raw_t_hi = compute_tight_age_interval(
+                    expected_age=state.age_ema,
+                    probs_101=state.last_probs_101,
+                    conformal_interval=latched_conf_iv,
+                    min_width=self.tight_min_width,
+                )
+                t_lo, t_hi = state.tight_lo, state.tight_hi
+                if abs(raw_t_lo - float(t_lo)) >= (0.5 + self.range_hysteresis_years):
+                    t_lo = cand_t_lo
+                if abs(raw_t_hi - float(t_hi)) >= (0.5 + self.range_hysteresis_years):
+                    t_hi = cand_t_hi
+                t_lo = max(c_lo, min(c_hi, t_lo))
+                t_hi = max(c_lo, min(c_hi, t_hi))
+                if t_hi < t_lo:
+                    t_lo, t_hi = cand_t_lo, cand_t_hi
+                t_lo, t_hi = _enforce_min_width(
+                    t_lo,
+                    t_hi,
+                    center=state.age_ema,
+                    min_width=self.tight_min_width,
+                    bound_lo=c_lo,
+                    bound_hi=c_hi,
+                )
+                state.tight_lo = t_lo
+                state.tight_hi = t_hi
+
+                # 3. 23-bracket deadband hysteresis around nominal .5 boundaries
+                cand_b_name, cand_b_idx, _, probs_23 = decode_age_bracket_23(
+                    expected_age=state.age_ema,
+                    probs_101=state.last_probs_101,
+                )
+                _, cur_b_lo, cur_b_hi = FINE_AGE_INTERVALS[state.bracket_idx]
+                if (
+                    state.age_ema < (float(cur_b_lo) - 0.5 - self.bracket_hysteresis_years)
+                    or state.age_ema >= (float(cur_b_hi) + 0.5 + self.bracket_hysteresis_years)
+                ):
+                    state.bracket_idx = cand_b_idx
+                    state.bracket_name = cand_b_name
+                bracket_conf = float(probs_23[state.bracket_idx])
+
+                # 4. Gender discrete-label hysteresis + HUD % deadband (raw floats remain strictly calibrated)
+                p_female = float(1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, state.gender_log_odds)))))
+                prev_gender = state.gender_label
+                if state.gender_label == "Female":
+                    if state.gender_log_odds <= -self.gender_hysteresis_logit:
+                        state.gender_label = "Male"
+                else:
+                    if state.gender_log_odds >= self.gender_hysteresis_logit:
+                        state.gender_label = "Female"
+                gender_flipped = state.gender_label != prev_gender
+                gender_conf = max(0.5, p_female if state.gender_label == "Female" else (1.0 - p_female))
+
+                raw_pct_f = float(np.clip(gender_conf * 100.0, 50.0, 100.0))
+                if gender_flipped or abs(raw_pct_f - float(state.display_gender_pct)) >= self.gender_pct_hysteresis:
+                    state.display_gender_pct = max(50, min(100, _round_half_up_int(raw_pct_f)))
 
         smoothed = BiometricEstimate(
             age_expected=state.age_ema,
             age_range_90=(state.range_lo, state.range_hi),
             age_range_label=f"{state.range_lo}-{state.range_hi}y",
-            age_bracket_23=bracket_name,
-            age_bracket_index=bracket_idx,
+            age_bracket_23=state.bracket_name,
+            age_bracket_index=state.bracket_idx,
             age_bracket_confidence=bracket_conf,
-            age_band_conformal=conf_now.age_band,
-            aleatoric_std=conf_now.sigma,
-            conformal_quantile_90=conf_now.quantile_90,
-            gender=gender,
+            age_band_conformal=conf_iv.age_band,
+            aleatoric_std=conf_iv.sigma,
+            conformal_quantile_90=conf_iv.quantile_90,
+            gender=state.gender_label,
             gender_confidence=gender_conf,
             female_probability=p_female,
             gender_logit=state.gender_log_odds,
             reid_embedding=state.last_reid,
             age_probs_101=state.last_probs_101,
             age_interval_probs_23=probs_23,
+            age_range_tight=(state.tight_lo, state.tight_hi),
+            age_display_mode=self.age_display_mode,
+            hud_gender_pct=state.display_gender_pct,
         )
+        state.last_estimate = smoothed
         is_locked = state.frames_observed >= self.lock_frames
         return smoothed, is_locked, state.frames_observed

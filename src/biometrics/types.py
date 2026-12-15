@@ -8,10 +8,13 @@ ByteTrack 128-D Re-ID tracking, and Range-Only HUD/CLI outputs.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
+
+VALID_AGE_DISPLAY_MODES: Tuple[str, ...] = ("tight", "bracket", "conformal90")
 
 
 @dataclass(frozen=True)
@@ -118,16 +121,43 @@ class BiometricEstimate:
     reid_embedding: np.ndarray  # (128,) L2-normalized float32
     age_probs_101: Optional[np.ndarray] = None
     age_interval_probs_23: Optional[np.ndarray] = None
+    age_range_tight: Optional[Tuple[int, int]] = None
+    age_display_mode: str = "tight"
+    hud_gender_pct: Optional[int] = None
 
-    def hud_label(self) -> str:
-        """Range-ONLY visual HUD label (e.g. '22-34y | Female 99%')."""
-        pct = int(round(float(np.clip(self.gender_confidence, 0.0, 1.0)) * 100.0))
-        return f"{self.age_range_label} | {self.gender} {pct}%"
+    def age_label(self, age_mode: Optional[str] = None) -> str:
+        """Formats the age range label for the requested display mode (`tight`, `bracket`, or `conformal90`)."""
+        mode = (self.age_display_mode if age_mode is None else str(age_mode)).strip().lower()
+        if mode not in VALID_AGE_DISPLAY_MODES:
+            raise ValueError(
+                f"Unsupported age_display_mode {mode!r}; expected one of {VALID_AGE_DISPLAY_MODES}."
+            )
+        if mode == "tight":
+            if self.age_range_tight is not None:
+                return f"{int(self.age_range_tight[0])}-{int(self.age_range_tight[1])}y"
+            return self.age_range_label
+        if mode == "bracket":
+            return f"{self.age_bracket_23}y"
+        return f"{int(self.age_range_90[0])}-{int(self.age_range_90[1])}y"
+
+    def hud_label(self, age_mode: Optional[str] = None) -> str:
+        """Range-ONLY visual HUD label (e.g. '25-30y | Female 99%')."""
+        if self.hud_gender_pct is not None:
+            pct = max(50, min(100, int(self.hud_gender_pct)))
+        else:
+            raw_conf = float(self.gender_confidence)
+            if not math.isfinite(raw_conf):
+                raw_conf = 0.5
+            pct = max(0, min(100, int(math.floor(float(np.clip(raw_conf, 0.0, 1.0)) * 100.0 + 0.5))))
+        return f"{self.age_label(age_mode=age_mode)} | {self.gender} {pct}%"
 
     def to_dict(self) -> Dict[str, Any]:
+        tight_pair = self.age_range_tight if self.age_range_tight is not None else self.age_range_90
         return {
+            "age_range_tight": [int(tight_pair[0]), int(tight_pair[1])],
             "age_range_90": [int(self.age_range_90[0]), int(self.age_range_90[1])],
             "age_range_label": self.age_range_label,
+            "age_display_mode": self.age_display_mode,
             "age_bracket_23": self.age_bracket_23,
             "age_bracket_confidence": round(float(self.age_bracket_confidence), 4),
             "age_band_conformal": self.age_band_conformal,

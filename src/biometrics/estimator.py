@@ -17,6 +17,8 @@ from __future__ import annotations
 import hashlib
 import math
 import os
+import platform
+import sys
 import threading
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
@@ -24,12 +26,26 @@ from typing import Dict, List, Optional, Sequence
 import cv2
 import numpy as np
 
-from .conformal import ConformalAgeCalibrator, decode_age_bracket_23
-from .models import MODEL_REGISTRY, compute_sha256, resolve_verified_model
+from .conformal import (
+    ConformalAgeCalibrator,
+    compute_tight_age_interval,
+    decode_age_bracket_23,
+)
+from .geometry import normalize_bgr_uint8
+from .models import (
+    MODEL_REGISTRY,
+    compute_sha256,
+    prepare_safe_ov_cache_dir,
+    resolve_verified_model,
+)
 from .types import BiometricEstimate
 
 FLAGSHIP_INPUT_SIZE: int = 224
 _AGE_BINS_101: np.ndarray = np.arange(101, dtype=np.float32)
+
+
+def _is_apple_silicon() -> bool:
+    return sys.platform == "darwin" and platform.machine().lower() in ("arm64", "aarch64")
 
 
 def preprocess_aligned_crops(
@@ -37,16 +53,16 @@ def preprocess_aligned_crops(
     input_size: int = FLAGSHIP_INPUT_SIZE,
 ) -> np.ndarray:
     """
-    Converts a list of aligned BGR uint8 crops into contiguous NCHW RGB float32
+    Converts a list of aligned BGR crops into contiguous NCHW RGB float32
     scaled strictly to `[-1.0, 1.0]` (`x / 127.5 - 1.0`).
+    Standard uint8 3-ch BGR crops pass through `normalize_bgr_uint8` bit-identically untouched.
     """
     tensors: List[np.ndarray] = []
     for crop in crops_bgr:
-        if crop is None or not isinstance(crop, np.ndarray) or crop.ndim != 3 or crop.shape[2] < 3:
-            raise ValueError("Each aligned crop must be a valid HxWx3 BGR array.")
-        bgr = crop[:, :, :3]
-        if bgr.dtype != np.uint8:
-            bgr = np.clip(bgr, 0, 255).astype(np.uint8)
+        try:
+            bgr = normalize_bgr_uint8(crop)
+        except ValueError as exc:
+            raise ValueError("Each aligned crop must be a valid non-empty image array.") from exc
         if bgr.shape[0] != input_size or bgr.shape[1] != input_size:
             interp = cv2.INTER_AREA if min(bgr.shape[:2]) > input_size else cv2.INTER_LINEAR
             bgr = cv2.resize(bgr, (input_size, input_size), interpolation=interp)
@@ -59,10 +75,24 @@ def preprocess_aligned_crops(
 
 
 def _softmax_rows(logits: np.ndarray) -> np.ndarray:
-    shifted = logits.astype(np.float64) - np.max(logits.astype(np.float64), axis=-1, keepdims=True)
-    exps = np.exp(shifted)
-    probs = exps / np.clip(np.sum(exps, axis=-1, keepdims=True), 1e-12, None)
-    return probs.astype(np.float32)
+    arr = np.asarray(logits, dtype=np.float64)
+    if arr.ndim == 1:
+        arr = arr[None, :]
+    n_rows, n_cols = arr.shape
+    out = np.empty((n_rows, n_cols), dtype=np.float32)
+    for i in range(n_rows):
+        row = arr[i]
+        if not np.all(np.isfinite(row)):
+            out[i] = 1.0 / float(max(1, n_cols))
+            continue
+        shifted = row - float(np.max(row))
+        exps = np.exp(shifted)
+        denom = float(np.sum(exps))
+        if not math.isfinite(denom) or denom <= 1e-12:
+            out[i] = 1.0 / float(max(1, n_cols))
+        else:
+            out[i] = (exps / denom).astype(np.float32)
+    return out
 
 
 def _sigmoid(x: float) -> float:
@@ -115,7 +145,12 @@ class FlagshipEstimator:
             models_dir=models_dir,
             verify_sha256=verify_sha256,
         )
-        self._num_threads: int = int(num_threads) if num_threads is not None else min(4, max(1, os.cpu_count() or 4))
+        if num_threads is not None:
+            self._num_threads = max(1, int(num_threads))
+        elif _is_apple_silicon():
+            self._num_threads = min(6, max(1, os.cpu_count() or 4))
+        else:
+            self._num_threads = min(4, max(1, os.cpu_count() or 4))
 
         self.backend_name: str = ""
         self._ort_session = None
@@ -139,10 +174,13 @@ class FlagshipEstimator:
             self._init_onnxruntime()
             return
 
-        # Auto: use NVIDIA CUDA ORT when available, else OpenVINO CPU f32 (fallback ORT CPU).
-        # CoreMLExecutionProvider is intentionally excluded: measured +5.14y / -18.2% gender
-        # corruption on dynamic B>=2 Flip-TTA batches with ConvNeXtV2 GRN subgraphs on macOS.
-        if self._has_ort_gpu_provider():
+        # Auto policy:
+        #   - NVIDIA CUDA ORT when available
+        #   - Apple Silicon (macOS arm64): ONNX Runtime CPU (CoreML strictly excluded due to
+        #     measured +5.14y / -18.2% gender corruption on ConvNeXtV2 GRN B>=2 Flip-TTA;
+        #     ORT CPU nt=6 is ~38-40% faster & ~445 MiB lower RSS than OpenVINO CPU on M1 Pro)
+        #   - x86 / Windows / Linux: OpenVINO CPU f32 (fallback ORT CPU)
+        if self._has_ort_gpu_provider() or _is_apple_silicon():
             self._init_onnxruntime()
             return
         try:
@@ -189,9 +227,9 @@ class FlagshipEstimator:
             f"flagship_v2|{self._model_sha256}|f32|{ov_ver}|{self.input_size}".encode("utf-8"),
             digest_size=8,
         ).hexdigest()
-        cache_dir = self.model_path.parent / ".ov_cache" / f"flagship_{cache_key}"
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        core.set_property({"CACHE_DIR": str(cache_dir)})
+        cache_dir = prepare_safe_ov_cache_dir(self.model_path.parent, f"flagship_{cache_key}")
+        if cache_dir is not None:
+            core.set_property({"CACHE_DIR": str(cache_dir)})
 
         compile_props = {
             "PERFORMANCE_HINT": "LATENCY",
@@ -235,7 +273,10 @@ class FlagshipEstimator:
                 return self._normalize_output_map(named)
             if self._ort_session is not None:
                 outs = self._ort_session.run(self._ort_output_names, {self._ort_input_name: batch_nchw})
-                named = {name: np.asarray(val, dtype=np.float32) for name, val in zip(self._ort_output_names, outs)}
+                named = {
+                    name: np.asarray(val, dtype=np.float32)
+                    for name, val in zip(self._ort_output_names, outs, strict=True)
+                }
                 return self._normalize_output_map(named)
         raise RuntimeError("FlagshipEstimator backend is not initialized.")
 
@@ -312,11 +353,6 @@ class FlagshipEstimator:
 
             reid_cat = out["reid_embedding"].reshape(2 * n, -1)
             reid_embs = _l2_normalize_rows(0.5 * (reid_cat[:n] + reid_cat[n:]))
-
-            iv_logits = None
-            if "age_interval_logits" in out:
-                iv_cat = out["age_interval_logits"].reshape(2 * n, -1)
-                iv_logits = 0.5 * (iv_cat[:n] + iv_cat[n:])
         else:
             out = self._run_forward(batch_x)
             probs_101 = _softmax_rows(out["age_logits"])
@@ -324,7 +360,6 @@ class FlagshipEstimator:
             lv = np.clip(out["log_variance"].reshape(n), -6.0, 5.0)
             aleatoric_stds = np.exp(0.5 * lv)
             reid_embs = _l2_normalize_rows(out["reid_embedding"].reshape(n, -1))
-            iv_logits = out["age_interval_logits"].reshape(n, -1) if "age_interval_logits" in out else None
 
         expected_ages = np.sum(probs_101 * _AGE_BINS_101[None, :], axis=-1)
         results: List[BiometricEstimate] = []
@@ -332,15 +367,24 @@ class FlagshipEstimator:
         for i in range(n):
             exp_age = float(np.clip(expected_ages[i], 0.0, 100.0))
             raw_std = float(aleatoric_stds[i])
+            if not math.isfinite(raw_std) or raw_std < 0.0:
+                raw_std = self.calibrator.std_floor
             conf_iv = self.calibrator.predict_interval(pred_age=exp_age, aleatoric_std=raw_std)
+            tight_lo, tight_hi, _, _ = compute_tight_age_interval(
+                expected_age=exp_age,
+                probs_101=probs_101[i],
+                conformal_interval=conf_iv,
+                min_width=2,
+            )
 
             bracket_name, bracket_idx, bracket_conf, probs_23 = decode_age_bracket_23(
                 expected_age=exp_age,
                 probs_101=probs_101[i],
-                interval_logits_23=(iv_logits[i] if iv_logits is not None else None),
             )
 
             g_logit = float(gender_logits[i])
+            if not math.isfinite(g_logit):
+                g_logit = 0.0
             p_female = _sigmoid(g_logit)
             gender = "Female" if p_female >= 0.5 else "Male"
             gender_conf = p_female if gender == "Female" else (1.0 - p_female)
@@ -363,6 +407,7 @@ class FlagshipEstimator:
                     reid_embedding=reid_embs[i].astype(np.float32),
                     age_probs_101=probs_101[i].astype(np.float32),
                     age_interval_probs_23=probs_23.astype(np.float32),
+                    age_range_tight=(tight_lo, tight_hi),
                 )
             )
 

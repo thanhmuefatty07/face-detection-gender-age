@@ -3,16 +3,16 @@
 Ultra-clean, **100% Torch-free** face detection, exact `REF_224` 5-point similarity alignment, calibrated **Conformal-90 age-range** estimation, gender classification, and 128-D Re-ID multi-face tracking powered by:
 
 - **Face Detector**: InsightFace **`SCRFD-10G`** (`models/scrfd_10g.onnx`, `4.23M` params, `82.80%` WIDERFace Hard AP) running natively on **ONNX Runtime** or **OpenVINO CPU (`f32`)** with fixed `640×640` aspect-preserving letterboxing, shape-keyed 9-head decoding, vectorized NumPy NMS, and strict fail-closed `[]` behavior (zero `insightface` dependency, zero ghost detections).
-- **Biometric Estimator**: **`CHRONOS-HybridNet V2 Flagship (p4)`** (`models/chronos_v2_flagship.onnx`, `96.71M` params, opset-17, baked `chronological` provenance + Stage-3 calibration `T_age=0.91598`, `T_gender=1.05945`, `gender_bias=+0.25`) paired with **1D `pred_age`-band Mondrian Conformal-90** (`std_floor=0.25`, zero std inflation).
-- **Range-Only Calibrated HUD**: Visual overlays display calibrated age ranges only (e.g. `22-34y | Female 99%`) stabilized with `ByteTracker` (128-D Re-ID) + `OneEuroLandmarkFilter` + `TargetLocker`, while `--json` exposes full structured fields (`age_range_90`, `age_bracket_23`, `gender`, `gender_confidence`, `age_expected`).
+- **Biometric Estimator**: **`CHRONOS-HybridNet V2 Flagship (p4)`** (`models/chronos_v2_flagship.onnx`, `96.71M` params, opset-17, baked `chronological` provenance + Stage-3 calibration `T_age=0.91598`, `T_gender=1.05945`, `gender_bias=+0.25`) paired with **Tight 60% (`[P20, P80]`)** CDF intervals clamped inside **1D `pred_age`-band Mondrian Conformal-90** (`std_floor=0.25`, zero std inflation).
+- **Range-Only Calibrated HUD**: Visual overlays display calibrated age ranges only (default Tight 60%, e.g. `25-30y | Female 99%`, switchable live via `[A]` to `Bracket 23` or `Conformal 90%`) stabilized with `ByteTracker` (Tier-2 IoU + 128-D Re-ID) + `OneEuroLandmarkFilter` + dual Age/Sex anti-jitter `TargetLocker`, while `--json` exposes full structured fields (`age_range_tight`, `age_range_90`, `age_bracket_23`, `age_display_mode`, `gender`, `gender_confidence`, `age_expected`).
 
 ```mermaid
 flowchart LR
-    IN["Webcam / Image / Video"] --> DET["SCRFD-10G (640x640 Letterbox)\nORT / OpenVINO f32 | Fail-Closed"]
+    IN["Webcam / Image / Video"] --> DET["SCRFD-10G (640x640 Letterbox)\nCoreML / OpenVINO f32 / ORT | Fail-Closed"]
     DET --> ALN["Exact REF_224 Aligner\nUnweighted Umeyama 5-pt\nINTER_LANCZOS4 | RGB [-1,1]"]
-    ALN --> EST["Flagship V2 ONNX (96.71M)\nOpenVINO CPU f32 / ORT\nOptional Flip-TTA | Baked Cal + 128-D Re-ID"]
-    EST --> TRK["ByteTracker (128-D Re-ID)\n+ OneEuroLandmarkFilter\n+ 1D pred_age Conformal-90 + TargetLocker"]
-    TRK --> OUT["Range-Only HUD & CLI JSON\n22-34y | Female 99%"]
+    ALN --> EST["Flagship V2 ONNX (96.71M)\nOpenVINO CPU f32 (x86) / ORT CPU 6T (M-series)\nOptional Flip-TTA | Baked Cal + 128-D Re-ID"]
+    EST --> TRK["ByteTracker (Tier-2 IoU + 128-D Re-ID)\n+ OneEuroLandmarkFilter\n+ Tight 60% / Conformal-90 + TargetLocker"]
+    TRK --> OUT["Range-Only HUD & CLI JSON\n25-30y | Female 99%"]
 ```
 
 ---
@@ -22,24 +22,26 @@ flowchart LR
 ```text
 face-detection-gender-age/
 ├── README.md
+├── pyproject.toml                    # Ruff (E/F/W/I/B) & pytest configuration
 ├── requirements.txt                  # Minimal Torch-free deps: onnxruntime, openvino, opencv-python, numpy
 ├── fetch_models.py                   # SHA-256-verified downloader (Kaggle Flagship V2 + pinned HF SCRFD-10G)
-├── run_client.py                     # Real-time webcam / video range-only HUD
-├── run.bat / run.sh / run.command    # Hardened launchers calling `fetch_models.py --verify-only`
+├── run_client.py                     # Real-time webcam / video range-only HUD (auto-mirror, [A]/[M]/[R])
+├── run.bat / run.sh / run.command    # Hardened launchers (PEP 668 auto-.venv + SHA-256 verification)
+├── .github/workflows/ci.yml          # SHA-pinned CI (Lint + Ubuntu/Windows/macOS test matrix)
 ├── models/                           # Gitignored binaries (fetched & SHA-256 verified locally)
 │   ├── scrfd_10g.onnx
 │   ├── chronos_v2_flagship.onnx
 │   └── chronos_v2_flagship_calibration.json
 ├── src/biometrics/
 │   ├── __init__.py                   # Public API
-│   ├── cli.py                        # Image / folder / video CLI (`--json`, `--output`)
-│   ├── models.py                     # Pinned SHA-256 registry & fail-closed path/hash validator
+│   ├── cli.py                        # Image / folder / video CLI (`--json`, `--output`, `--age-mode`)
+│   ├── models.py                     # Pinned SHA-256 registry & fail-closed path/ancestor-link/hash validator
 │   ├── types.py                      # Dataclasses: BoundingBox, FaceDetection, BiometricEstimate, TrackedFace
 │   ├── geometry.py                   # Exact unweighted Umeyama -> ARCFACE_CANONICAL_224, head pose, One-Euro
 │   ├── scrfd.py                      # Native SCRFD-10G (640x640 letterbox, shape-keyed decoder, vectorized NMS)
-│   ├── conformal.py                  # 1D pred_age Mondrian Conformal-90 (6 bands, std_floor=0.25) + 23 brackets
-│   ├── estimator.py                  # Torch-free Flagship V2 engine (OpenVINO CPU f32 & ORT + Flip-TTA)
-│   ├── tracker.py                    # Pure-NumPy ByteTracker (128-D Re-ID) + TargetLocker range smoothing
+│   ├── conformal.py                  # Tight 60% [P20,P80] + 1D pred_age Mondrian Conformal-90 + 23 brackets
+│   ├── estimator.py                  # Torch-free Flagship V2 engine (OpenVINO CPU f32 & ORT CPU + Flip-TTA)
+│   ├── tracker.py                    # Pure-NumPy ByteTracker (Tier-2 + 128-D Re-ID) + anti-jitter TargetLocker
 │   └── pipeline.py                   # Unified synchronous & async pipeline + range-only HUD renderer
 └── tests/
     ├── conftest.py
@@ -92,10 +94,13 @@ python fetch_models.py --verify-only
 ### Single Image / Folder / Video CLI
 
 ```bash
-# Range-only summary on a single image
+# Range-only summary on a single image (default age mode: tight 60% [P20, P80])
 python -m src.biometrics.cli path/to/portrait.jpg
 
-# Structured JSON output (exposes age_range_90, age_bracket_23, gender, gender_confidence, age_expected)
+# Switch age range display mode (`tight`, `bracket`, or `conformal90`)
+python -m src.biometrics.cli path/to/portrait.jpg --age-mode conformal90
+
+# Structured JSON output (exposes age_range_tight, age_range_90, age_bracket_23, gender, gender_confidence, age_expected)
 python -m src.biometrics.cli path/to/portrait.jpg --json
 
 # Save range-only annotated image or video, optionally with Flip-TTA
@@ -107,23 +112,42 @@ python -m src.biometrics.cli path/to/clip.mp4 --output annotated.mp4
 ### Real-Time Webcam / Video HUD
 
 ```bash
-# Direct Python launch
+# Direct Python launch (auto-mirrors live webcams, Tight 60% age range by default)
 python run_client.py --source 0 --show-fps
 
-# Select runtime backend & Flip-TTA explicitly
-python run_client.py --source 0 --backend onnxruntime --no-flip-tta --show-fps
-python run_client.py --source path/to/video.mp4 --backend openvino --flip-tta --show-fps
+# Customize age mode, mirror override, runtime backend, or Flip-TTA
+python run_client.py --source 0 --age-mode tight --no-mirror --show-fps
+python run_client.py --source path/to/video.mp4 --age-mode conformal90 --flip-tta --show-fps
 
-# Or use the hardened OS launchers (verifies SHA-256 before starting)
+# Network streams require explicit opt-in (`--allow-network-source`)
+python run_client.py --source rtsp://camera.local/stream --allow-network-source --show-fps
+
+# Or use the hardened OS launchers (auto-.venv on macOS/Linux PEP 668 + SHA-256 verification)
 run.bat          # Windows
 ./run.sh         # Linux / macOS
+./run.command    # macOS Finder double-click / terminal
 ```
 
-HUD controls: `Q` / `ESC` to quit, `R` to reset tracker & TargetLocker state.
+HUD controls:
+- **`[A]`**: Cycle age display mode live (`Tight 60%` -> `Bracket 23` -> `Conformal 90%`) without resetting locks
+- **`[M]`**: Toggle horizontal webcam mirror (resets tracker cleanly)
+- **`[R]`**: Reset tracker & `TargetLocker` state
+- **`[Q]` / `[ESC]`**: Quit
 
 ---
 
-## Measured Windows CPU Benchmarks
+## Measured Benchmarks
+
+### Apple Silicon (macOS ARM64 — Apple M1 Pro)
+
+Measured with `--backend auto` (`SCRFD-10G` on `CoreMLExecutionProvider`; `Flagship V2` on `CPUExecutionProvider` with `num_threads=6` and `CoreMLExecutionProvider` strictly excluded to preserve exact FP32 Flip-TTA parity):
+
+| Component | Auto Backend on M1 Pro | Flip-TTA | Mean (ms) | Peak RSS (MiB) |
+| :--- | :--- | :---: | ---: | ---: |
+| **SCRFD-10G (`640×640`)** | ONNX Runtime CoreML (`1.94×` vs CPU) | — | **33.7** | — |
+| **Flagship V2 (`224×224`, 96.71M)** | ONNX Runtime CPU (`6` threads, FP32) | Off (`B=1`) | **106.5** | **629** |
+
+### Windows x86 CPU (`Intel Core i3-8130U`)
 
 Measured in isolated subprocesses on **`Intel(R) Core(TM) i3-8130U CPU @ 2.20GHz`** (2C/4T, `3.86 GiB` RAM, Windows 10/11, Python `3.11.9`, `onnxruntime 1.20.1`, `openvino 2025.4.1`, `0` PyTorch imports, warm runs after 3 warmup passes):
 
