@@ -139,7 +139,9 @@ class FlagshipEstimator:
             self._init_onnxruntime()
             return
 
-        # Auto: use GPU ORT when CUDA/CoreML is available, else OpenVINO CPU f32 (fallback ORT CPU)
+        # Auto: use NVIDIA CUDA ORT when available, else OpenVINO CPU f32 (fallback ORT CPU).
+        # CoreMLExecutionProvider is intentionally excluded: measured +5.14y / -18.2% gender
+        # corruption on dynamic B>=2 Flip-TTA batches with ConvNeXtV2 GRN subgraphs on macOS.
         if self._has_ort_gpu_provider():
             self._init_onnxruntime()
             return
@@ -154,7 +156,7 @@ class FlagshipEstimator:
             import onnxruntime as ort
 
             avail = set(ort.get_available_providers())
-            return bool(avail & {"CUDAExecutionProvider", "CoreMLExecutionProvider"})
+            return "CUDAExecutionProvider" in avail
         except Exception:
             return False
 
@@ -162,9 +164,7 @@ class FlagshipEstimator:
         import onnxruntime as ort
 
         avail = ort.get_available_providers()
-        providers = [
-            p for p in ("CUDAExecutionProvider", "CoreMLExecutionProvider", "CPUExecutionProvider") if p in avail
-        ]
+        providers = [p for p in ("CUDAExecutionProvider", "CPUExecutionProvider") if p in avail]
         if not providers:
             providers = ["CPUExecutionProvider"]
 

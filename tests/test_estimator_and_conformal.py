@@ -162,15 +162,15 @@ def test_real_flagship_openvino_f32_vs_onnxruntime_cpu_parity(synthetic_face_cro
     del est_ov
     gc.collect()
 
-    # 2. ONNX Runtime CPU
+    # 2. ONNX Runtime (strictly excludes broken CoreMLExecutionProvider on macOS)
     est_ort = FlagshipEstimator(backend="onnxruntime", flip_tta=False, verify_sha256=True)
     assert est_ort.backend_name.startswith("onnxruntime:")
+    assert est_ort.backend_name != "onnxruntime:CoreMLExecutionProvider"
     res_ort_single = est_ort.predict(synthetic_face_crop_224, flip_tta=False)
     res_ort_tta = est_ort.predict(synthetic_face_crop_224, flip_tta=True)
 
-    # Numerical parity gates (single-pass & Flip-TTA):
-    # Strict FP32-vs-FP32 tolerances on CPUExecutionProvider; official <0.01y cross-runtime
-    # parity gate when ORT accelerates on Apple CoreML (ANE/GPU FP16) or CUDA.
+    # Strict FP32 parity gates (single-pass & Flip-TTA) on CPUExecutionProvider;
+    # <0.01y cross-runtime gate when ORT runs on CUDAExecutionProvider.
     is_ort_cpu_fp32 = est_ort.backend_name == "onnxruntime:CPUExecutionProvider"
     max_age_tol = 1e-3 if is_ort_cpu_fp32 else 0.01
     max_gender_tol = 1e-4 if is_ort_cpu_fp32 else 0.01
