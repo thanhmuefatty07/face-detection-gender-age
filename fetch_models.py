@@ -1,10 +1,11 @@
 """
 SHA-256-Verified Production Model Fetcher
 =========================================
-Downloads and cryptographically verifies the three pinned production artifacts:
-  1. `models/scrfd_10g.onnx`                     (pinned HuggingFace revision)
-  2. `models/chronos_v2_flagship.onnx`           (Kaggle: vnthanhphm/chronos-v2-flagship-final)
-  3. `models/chronos_v2_flagship_calibration.json` (Kaggle: vnthanhphm/chronos-v2-flagship-final)
+Downloads and cryptographically verifies the three pinned production artifacts
+from GitHub Releases (`v2.0.0-models`, zero authentication required):
+  1. `models/scrfd_10g.onnx`                     (16.9 MB)
+  2. `models/chronos_v2_flagship.onnx`           (387.3 MB)
+  3. `models/chronos_v2_flagship_calibration.json` (38.1 KB)
 
 Security invariants:
   - Streams to a temporary sibling file and verifies exact byte size + SHA-256
@@ -52,7 +53,7 @@ from src.biometrics.models import (  # noqa: E402
     verify_artifact_file,
 )
 
-ALLOWED_HTTPS_HOSTS = frozenset({"huggingface.co"})
+ALLOWED_HTTPS_HOSTS = frozenset({"github.com", "huggingface.co"})
 KAGGLE_TIMEOUT_SECONDS: int = 600
 _NAT64_WELL_KNOWN_NET = ipaddress.ip_network("64:ff9b::/96")
 _NAT64_LOCAL_NET = ipaddress.ip_network("64:ff9b:1::/48")
@@ -188,6 +189,8 @@ def _download_https_verified(spec: ModelArtifactSpec, dest: Path) -> None:
                         f"expected {spec.size_bytes:,} B, got {declared_len:,} B."
                     )
 
+            next_progress_bytes = 50 * 1024 * 1024
+            show_progress = spec.size_bytes >= next_progress_bytes
             with tempfile.NamedTemporaryFile(
                 mode="wb",
                 prefix=f".{dest.name}.tmp.",
@@ -207,6 +210,10 @@ def _download_https_verified(spec: ModelArtifactSpec, dest: Path) -> None:
                         )
                     out.write(chunk)
                     hasher.update(chunk)
+                    if show_progress and written >= next_progress_bytes and written < spec.size_bytes:
+                        pct = (written / float(spec.size_bytes)) * 100.0
+                        print(f"          {spec.filename}: {written / (1024 * 1024):.1f} MiB ({pct:.0f}%)")
+                        next_progress_bytes += 50 * 1024 * 1024
 
         digest = hasher.hexdigest().lower()
         if written != spec.size_bytes:
@@ -403,14 +410,16 @@ def fetch_artifacts(
             failures += 1
             continue
 
-        print(f"[FETCH]   {spec.filename} ({spec.size_bytes:,} B) from {spec.source_type}...")
+        use_kaggle = kaggle_config_dir is not None and bool(spec.kaggle_dataset)
+        active_source = "kaggle" if use_kaggle else spec.source_type
+        print(f"[FETCH]   {spec.filename} ({spec.size_bytes:,} B) from {active_source}...")
         try:
-            if spec.source_type == "https":
+            if active_source == "https":
                 _download_https_verified(spec, dest)
-            elif spec.source_type == "kaggle":
+            elif active_source == "kaggle":
                 _download_kaggle_verified(spec, dest, kaggle_config_dir=kaggle_config_dir)
             else:
-                raise ValueError(f"Unsupported source_type: {spec.source_type!r}")
+                raise ValueError(f"Unsupported source_type: {active_source!r}")
 
             verify_artifact_file(
                 dest,

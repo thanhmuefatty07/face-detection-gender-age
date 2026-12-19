@@ -122,7 +122,9 @@ def test_pinned_model_registry_uses_https_or_kaggle_only() -> None:
         assert re.fullmatch(r"[0-9a-f]{64}", spec.sha256)
         assert spec.size_bytes > 0
         if spec.source_type == "https":
-            assert spec.url is not None and spec.url.startswith("https://huggingface.co/")
+            assert spec.url is not None and spec.url.startswith(
+                "https://github.com/thanhmuefatty07/face-detection-gender-age/releases/download/v2.0.0-models/"
+            )
 
 
 def test_repo_static_security_and_hygiene_audit() -> None:
@@ -214,6 +216,26 @@ def test_fetch_models_redirect_downgrade_zip_bomb_and_dir_dest_rejected(tmp_path
     models_d.mkdir()
     (models_d / "scrfd_10g.onnx").mkdir()
     assert fetch_models.fetch_artifacts(["scrfd_10g"], models_dir=models_d, verify_only=False) == 1
+
+    # 4. All 3 pinned production artifacts use HTTPS GitHub Releases allowlisted hosts & untrusted host fails closed
+    for key, art in MODEL_REGISTRY.items():
+        assert art.source_type == "https", key
+        assert art.url is not None and art.url.startswith(
+            "https://github.com/thanhmuefatty07/face-detection-gender-age/releases/download/v2.0.0-models/"
+        ), (key, art.url)
+        host = (urllib.parse.urlparse(art.url).hostname or "").lower()
+        assert host in fetch_models.ALLOWED_HTTPS_HOSTS
+
+    untrusted_spec = ModelArtifactSpec(
+        key="evil",
+        filename="evil.onnx",
+        size_bytes=16,
+        sha256="0" * 64,
+        source_type="https",
+        url="https://evil.example.com/evil.onnx",
+    )
+    with pytest.raises(ModelIntegrityError, match="unpinned URL"):
+        fetch_models._download_https_verified(untrusted_spec, tmp_path / "evil.onnx")
 
 
 def _make_dir_link_or_patch(tmp_path: Path, link_path: Path, target_dir: Path, monkeypatch) -> None:

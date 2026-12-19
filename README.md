@@ -24,7 +24,7 @@ face-detection-gender-age/
 ├── README.md
 ├── pyproject.toml                    # Ruff (E/F/W/I/B) & pytest configuration
 ├── requirements.txt                  # Minimal Torch-free deps: onnxruntime, openvino, opencv-python, numpy
-├── fetch_models.py                   # SHA-256-verified downloader (Kaggle Flagship V2 + pinned HF SCRFD-10G)
+├── fetch_models.py                   # SHA-256-verified downloader (GitHub Releases v2.0.0-models, zero auth)
 ├── run_client.py                     # Real-time webcam / video range-only HUD (auto-mirror, [A]/[M]/[R])
 ├── run.bat / run.sh / run.command    # Hardened launchers (PEP 668 auto-.venv + SHA-256 verification)
 ├── .github/workflows/ci.yml          # SHA-pinned CI (Lint + Ubuntu/Windows/macOS test matrix)
@@ -63,13 +63,9 @@ face-detection-gender-age/
 pip install -r requirements.txt
 ```
 
-To fetch the private Flagship V2 ONNX weights from Kaggle (one-time setup), also install the optional Kaggle CLI and configure `~/.kaggle/kaggle.json`:
-
-```bash
-pip install "kaggle>=1.6.0"
-```
-
 ### 2. Fetch & SHA-256-Verify Production Models
+
+All 3 pinned production models are hosted directly on **GitHub Releases (`v2.0.0-models`)** — no Kaggle CLI or authentication required:
 
 ```bash
 python fetch_models.py
@@ -83,9 +79,11 @@ python fetch_models.py --verify-only
 
 | Artifact (`models/`) | Exact Size | Pinned SHA-256 | Source |
 | :--- | ---: | :--- | :--- |
-| `scrfd_10g.onnx` | `16,923,827 B` | `5838f7fe053675b1c7a08b633df49e7af5495cee0493c7dcf6697200b85b5b91` | HuggingFace `immich-app/buffalo_l` (`d0971591...`, `detection/model.onnx`) |
-| `chronos_v2_flagship.onnx` | `387,283,300 B` | `9bb369770fd4a8ce8f1e1ef9e03cfccad4fa740351c56b13f225c46fa020066f` | Kaggle `vnthanhphm/chronos-v2-flagship-final` |
-| `chronos_v2_flagship_calibration.json` | `38,134 B` | `cb0c9214ee05c7596f621a66f00ae664f94eef0ea866052d69d76890b057742e` | Kaggle `vnthanhphm/chronos-v2-flagship-final` |
+| `scrfd_10g.onnx` | `16,923,827 B` | `5838f7fe053675b1c7a08b633df49e7af5495cee0493c7dcf6697200b85b5b91` | GitHub Releases `v2.0.0-models` (`scrfd_10g.onnx`) |
+| `chronos_v2_flagship.onnx` | `387,283,300 B` | `9bb369770fd4a8ce8f1e1ef9e03cfccad4fa740351c56b13f225c46fa020066f` | GitHub Releases `v2.0.0-models` (`chronos_v2_flagship.onnx`) |
+| `chronos_v2_flagship_calibration.json` | `38,134 B` | `cb0c9214ee05c7596f621a66f00ae664f94eef0ea866052d69d76890b057742e` | GitHub Releases `v2.0.0-models` (`chronos_v2_flagship_calibration.json`) |
+
+*(Optional backup mirror: Flagship V2 weights are also archived privately on Kaggle at `vnthanhphm/chronos-v2-flagship-final`; pass `--kaggle-config-dir <dir>` to fetch from Kaggle.)*
 
 ---
 

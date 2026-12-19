@@ -48,6 +48,10 @@ class ModelArtifactSpec:
 
 REPO_ROOT: Path = Path(__file__).resolve().parent.parent.parent
 DEFAULT_MODELS_DIR: Path = REPO_ROOT / "models"
+GITHUB_RELEASE_TAG: str = "v2.0.0-models"
+GITHUB_RELEASE_BASE_URL: str = (
+    f"https://github.com/thanhmuefatty07/face-detection-gender-age/releases/download/{GITHUB_RELEASE_TAG}"
+)
 
 MODEL_REGISTRY: Dict[str, ModelArtifactSpec] = {
     "scrfd_10g": ModelArtifactSpec(
@@ -56,10 +60,7 @@ MODEL_REGISTRY: Dict[str, ModelArtifactSpec] = {
         size_bytes=16_923_827,
         sha256="5838f7fe053675b1c7a08b633df49e7af5495cee0493c7dcf6697200b85b5b91",
         source_type="https",
-        url=(
-            "https://huggingface.co/immich-app/buffalo_l/resolve/"
-            "d09715916a0778919a770c343533641e250b8699/detection/model.onnx"
-        ),
+        url=f"{GITHUB_RELEASE_BASE_URL}/scrfd_10g.onnx",
         license_note="InsightFace Pretrained SCRFD-10G — Non-Commercial Research Only",
     ),
     "flagship_onnx": ModelArtifactSpec(
@@ -67,7 +68,8 @@ MODEL_REGISTRY: Dict[str, ModelArtifactSpec] = {
         filename="chronos_v2_flagship.onnx",
         size_bytes=387_283_300,
         sha256="9bb369770fd4a8ce8f1e1ef9e03cfccad4fa740351c56b13f225c46fa020066f",
-        source_type="kaggle",
+        source_type="https",
+        url=f"{GITHUB_RELEASE_BASE_URL}/chronos_v2_flagship.onnx",
         kaggle_dataset="vnthanhphm/chronos-v2-flagship-final",
         kaggle_filename="chronos_v2_base_convnextv2_base_224.onnx",
         license_note="CHRONOS-HybridNet V2 Flagship (p4) — Non-Commercial Research Only",
@@ -77,7 +79,8 @@ MODEL_REGISTRY: Dict[str, ModelArtifactSpec] = {
         filename="chronos_v2_flagship_calibration.json",
         size_bytes=38_134,
         sha256="cb0c9214ee05c7596f621a66f00ae664f94eef0ea866052d69d76890b057742e",
-        source_type="kaggle",
+        source_type="https",
+        url=f"{GITHUB_RELEASE_BASE_URL}/chronos_v2_flagship_calibration.json",
         kaggle_dataset="vnthanhphm/chronos-v2-flagship-final",
         kaggle_filename="calibration_and_soup_report.json",
         license_note="CHRONOS-HybridNet V2 Stage-3 Calibration & Conformal Quantiles",
